@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' blob: data:; font-src 'self' data:"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Collageterest</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <span class="brand-name">Collageterest</span>
+          <span class="project-name" id="projectName">Proyecto sin título</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn ghost" data-action="new" title="Nuevo proyecto (Ctrl/Cmd+N)">Nuevo</button>
+          <button class="btn ghost" data-action="open" title="Abrir proyecto (Ctrl/Cmd+O)">Abrir</button>
+          <button class="btn ghost" data-action="save" title="Guardar proyecto (Ctrl/Cmd+S)">Guardar</button>
+          <span class="divider"></span>
+          <button class="btn ghost" data-action="copy" title="Copiar collage al portapapeles (pegar en Figma, Miro…)">Copiar</button>
+          <button class="btn primary" data-action="export" title="Exportar (Ctrl/Cmd+E)">Exportar</button>
+        </div>
+      </header>
+
+      <!-- Panel izquierdo: fuentes y biblioteca -->
+      <aside class="panel left">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="sources" role="tab">Fuentes</button>
+          <button class="tab" data-tab="library" role="tab">Biblioteca <span class="badge" id="libraryCount">0</span></button>
+        </nav>
+
+        <section class="tab-panel active" data-panel="sources">
+          <div class="card">
+            <h3>Tablero de Pinterest</h3>
+            <form id="boardForm" class="stack">
+              <input id="boardUrl" type="text" placeholder="pinterest.com/usuario/tablero" autocomplete="off" spellcheck="false" />
+              <div class="row">
+                <select id="boardMode" title="Método de carga">
+                  <option value="auto">Auto (completo → RSS)</option>
+                  <option value="public">Tablero completo (web pública)</option>
+                  <option value="rss">RSS (pines recientes)</option>
+                  <option value="api">API oficial (token)</option>
+                </select>
+                <input id="boardLimit" type="number" min="5" max="1000" step="5" value="150" title="Máximo de pines" />
+              </div>
+              <button class="btn primary block" type="submit" id="boardSubmit">Cargar tablero</button>
+            </form>
+            <p class="hint">Admite URLs de tablero, de sección (<code>/usuario/tablero/seccion</code>) y enlaces cortos <code>pin.it</code>. Puedes combinar varios tableros.</p>
+          </div>
+
+          <div class="card" id="sourcesCard" hidden>
+            <h3>Cargado</h3>
+            <ul class="source-list" id="sourceList"></ul>
+          </div>
+
+          <div class="card dropzone" id="dropzone">
+            <h3>Imágenes propias</h3>
+            <p class="hint">Arrastra capturas o imágenes aquí, o</p>
+            <button class="btn block" data-action="import">Importar imágenes…</button>
+          </div>
+
+          <details class="card">
+            <summary><h3>API oficial de Pinterest</h3></summary>
+            <p class="hint">
+              Para tableros privados o propios. Crea una app en
+              <a href="https://developers.pinterest.com/apps/" data-external>developers.pinterest.com</a> y pega un token de acceso con
+              permisos <code>boards:read</code> y <code>pins:read</code>. Se guarda cifrado en tu equipo.
+            </p>
+            <div class="stack">
+              <input id="apiToken" type="password" placeholder="pina_…" autocomplete="off" />
+              <div class="row">
+                <button class="btn" id="saveToken" type="button">Guardar token</button>
+                <button class="btn" id="listBoards" type="button">Mis tableros</button>
+              </div>
+              <p class="hint" id="tokenStatus">Sin token configurado.</p>
+              <ul class="source-list" id="apiBoards"></ul>
+            </div>
+          </details>
+
+          <div class="footer-links">
+            <button class="link" id="clearCache" type="button">Vaciar caché de imágenes</button>
+          </div>
+        </section>
+
+        <section class="tab-panel" data-panel="library">
+          <div class="library-tools">
+            <div class="row">
+              <button class="btn small" data-select="all">Todas</button>
+              <button class="btn small" data-select="none">Ninguna</button>
+              <button class="btn small" data-select="invert">Invertir</button>
+              <select id="libraryFilter" class="small">
+                <option value="all">Ver todas</option>
+                <option value="selected">En el collage</option>
+                <option value="excluded">Descartadas</option>
+                <option value="flagged">Con avisos</option>
+              </select>
+            </div>
+            <p class="hint">Clic: incluir/descartar · ★: destacada · Arrastra para reordenar · Doble clic: abrir pin</p>
+          </div>
+          <div class="library-grid" id="libraryGrid"></div>
+          <div class="empty small" id="libraryEmpty">Aún no hay imágenes.</div>
+        </section>
+      </aside>
+
+      <!-- Escenario -->
+      <main class="stage">
+        <div class="stage-toolbar">
+          <span id="sizeLabel" class="muted">—</span>
+          <span id="layoutLabel" class="pill" hidden></span>
+          <span class="spacer"></span>
+          <button class="btn small ghost" id="zoomOut" title="Alejar">−</button>
+          <span id="zoomLabel" class="muted mono">Ajustar</span>
+          <button class="btn small ghost" id="zoomIn" title="Acercar">+</button>
+          <button class="btn small ghost" id="zoomFit" title="Ajustar a la ventana">Ajustar</button>
+        </div>
+        <div class="canvas-wrap" id="canvasWrap">
+          <canvas id="preview"></canvas>
+          <div class="empty-state" id="emptyState">
+            <div class="empty-art" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+            <h2>Empieza con un tablero</h2>
+            <p>Pega la URL de un tablero de Pinterest en el panel izquierdo o arrastra imágenes a la ventana.</p>
+          </div>
+          <div class="tooltip" id="tooltip" hidden></div>
+        </div>
+        <div class="statusbar">
+          <div class="progress" id="progress" hidden><div class="progress-bar" id="progressBar"></div></div>
+          <span id="statusText" class="muted">Listo.</span>
+        </div>
+      </main>
+
+      <!-- Panel derecho: diseño e insights -->
+      <aside class="panel right">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="design" role="tab">Diseño</button>
+          <button class="tab" data-tab="insights" role="tab">Insights <span class="badge accent" id="recCount">0</span></button>
+        </nav>
+
+        <section class="tab-panel active" data-panel="design">
+          <div class="section">
+            <h4>Formato</h4>
+            <select id="formatId"></select>
+            <div class="row" id="customSize" hidden>
+              <input type="number" id="customW" min="1" step="any" title="Ancho" />
+              <span class="muted">×</span>
+              <input type="number" id="customH" min="1" step="any" title="Alto" />
+              <select id="customUnit">
+                <option value="px">px</option>
+                <option value="mm">mm</option>
+                <option value="cm">cm</option>
+                <option value="in">in</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="segmented" id="orientation">
+                <button data-value="portrait" title="Vertical">Vertical</button>
+                <button data-value="landscape" title="Horizontal">Horizontal</button>
+              </div>
+              <select id="dpi" title="Resolución (ppp)">
+                <option value="72">72 ppp</option>
+                <option value="150">150 ppp</option>
+                <option value="300">300 ppp</option>
+              </select>
+            </div>
+            <p class="hint mono" id="sizeReadout"></p>
+          </div>
+
+          <div class="section">
+            <h4>Maqueta</h4>
+            <div class="layout-grid" id="layoutGrid"></div>
+            <p class="hint" id="layoutHint"></p>
+            <label class="field" data-for="grid masonry">
+              <span>Columnas <b id="columnsValue">auto</b></span>
+              <input type="range" id="columns" min="0" max="16" step="1" />
+            </label>
+            <label class="check" data-for="masonry"><input type="checkbox" id="evenBottom" /> Igualar borde inferior (recorta ligeramente)</label>
+            <label class="field" data-for="moodboard">
+              <span>Rotación <b id="rotationValue"></b></span>
+              <input type="range" id="rotation" min="0" max="15" step="1" />
+            </label>
+            <div class="row" data-for="moodboard bento">
+              <button class="btn small block" id="reshuffle" type="button">Barajar composición</button>
+            </div>
+            <label class="field">
+              <span>Orden</span>
+              <select id="sort">
+                <option value="original">Manual / original</option>
+                <option value="hue">Por tono (degradado de color)</option>
+                <option value="brightness">Por luminosidad</option>
+                <option value="board">Por tablero</option>
+                <option value="aspect">Por proporción</option>
+                <option value="random">Aleatorio</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="section">
+            <h4>Estilo</h4>
+            <label class="field"><span>Separación <b id="gapValue"></b></span><input type="range" id="gap" min="0" max="60" step="1" /></label>
+            <label class="field"><span>Margen <b id="paddingValue"></b></span><input type="range" id="padding" min="0" max="120" step="1" /></label>
+            <label class="field"><span>Esquinas <b id="radiusValue"></b></span><input type="range" id="radius" min="0" max="40" step="1" /></label>
+            <label class="field"><span>Marco polaroid <b id="frameValue"></b></span><input type="range" id="frame" min="0" max="30" step="1" /></label>
+            <div class="row">
+              <div class="segmented" id="fit">
+                <button data-value="cover" title="Rellenar la celda recortando">Recortar</button>
+                <button data-value="contain" title="Mostrar la imagen entera">Encajar</button>
+              </div>
+              <label class="check"><input type="checkbox" id="shadow" /> Sombra</label>
+            </div>
+            <div class="row bg-row">
+              <span>Fondo</span>
+              <input type="color" id="background" />
+              <div class="bg-swatches" id="bgSwatches"></div>
+            </div>
+          </div>
+
+          <div class="section">
+            <h4>Textos</h4>
+            <input id="title" type="text" placeholder="Título (p. ej. Benchmark onboarding fintech)" />
+            <input id="subtitle" type="text" placeholder="Subtítulo / objetivo del research" />
+            <div class="segmented" id="titleAlign">
+              <button data-value="left">Izquierda</button>
+              <button data-value="center">Centro</button>
+            </div>
+            <label class="check"><input type="checkbox" id="showCaptions" /> Pie con el título de cada pin</label>
+            <label class="check"><input type="checkbox" id="showNumbers" /> Numerar referencias</label>
+            <label class="check"><input type="checkbox" id="showCredits" /> Créditos de fuentes</label>
+          </div>
+
+          <div class="section">
+            <h4>Paleta</h4>
+            <label class="check"><input type="checkbox" id="showPalette" /> Incluir paleta extraída</label>
+            <label class="field"><span>Colores <b id="paletteCountValue"></b></span><input type="range" id="paletteCount" min="3" max="8" step="1" /></label>
+            <label class="check"><input type="checkbox" id="paletteHex" /> Mostrar códigos HEX</label>
+          </div>
+        </section>
+
+        <section class="tab-panel" data-panel="insights">
+          <div id="insights"></div>
+        </section>
+      </aside>
+    </div>
+
+    <dialog id="exportDialog" class="dialog">
+      <form method="dialog" class="stack">
+        <h3>Exportar</h3>
+        <div class="export-grid" id="exportFormats">
+          <label><input type="radio" name="fmt" value="png" checked /> <span><b>PNG</b><small>Sin pérdida</small></span></label>
+          <label><input type="radio" name="fmt" value="jpg" /> <span><b>JPG</b><small>Ligero</small></span></label>
+          <label><input type="radio" name="fmt" value="webp" /> <span><b>WebP</b><small>Web</small></span></label>
+          <label><input type="radio" name="fmt" value="pdf" /> <span><b>PDF</b><small>Impresión</small></span></label>
+        </div>
+        <label class="field" id="qualityField"><span>Calidad <b id="qualityValue">92</b></span><input type="range" id="quality" min="50" max="100" value="92" /></label>
+        <label class="field"><span>Escala</span>
+          <select id="exportScale">
+            <option value="1">1× (tamaño del formato)</option>
+            <option value="2">2× (retina)</option>
+            <option value="0.5">0,5× (borrador)</option>
+          </select>
+        </label>
+        <p class="hint mono" id="exportSize"></p>
+        <div class="row end">
+          <button class="btn" value="cancel">Cancelar</button>
+          <button class="btn primary" id="doExport" value="default">Exportar imagen</button>
+        </div>
+        <hr />
+        <h4>Research</h4>
+        <div class="row wrap">
+          <button class="btn small" type="button" data-export="report-html">Informe HTML</button>
+          <button class="btn small" type="button" data-export="report-md">Informe Markdown</button>
+          <button class="btn small" type="button" data-export="tokens-json">Tokens JSON</button>
+          <button class="btn small" type="button" data-export="tokens-css">Variables CSS</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="drop-overlay" id="dropOverlay" hidden><div>Suelta las imágenes para añadirlas</div></div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

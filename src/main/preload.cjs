@@ -1,0 +1,28 @@
+'use strict';
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+contextBridge.exposeInMainWorld('api', {
+  fetchBoard: (opts) => ipcRenderer.invoke('pinterest:fetchBoard', opts),
+  listBoards: () => ipcRenderer.invoke('pinterest:listBoards'),
+  getToken: () => ipcRenderer.invoke('settings:getToken'),
+  setToken: (token) => ipcRenderer.invoke('settings:setToken', token),
+  downloadImages: (list) => ipcRenderer.invoke('images:download', list),
+  readLocalFiles: (paths) => ipcRenderer.invoke('files:readLocal', paths),
+  pickImages: () => ipcRenderer.invoke('files:pickImages'),
+  saveFile: (opts) => ipcRenderer.invoke('files:save', opts),
+  openProject: () => ipcRenderer.invoke('files:openProject'),
+  consumePendingOpen: () => ipcRenderer.invoke('files:consumePendingOpen'),
+  copyImage: (data) => ipcRenderer.invoke('clipboard:writeImage', data),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  clearCache: () => ipcRenderer.invoke('cache:clear'),
+  appInfo: () => ipcRenderer.invoke('app:info'),
+  pathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || null;
+    } catch {
+      return null;
+    }
+  },
+  onProgress: (cb) => ipcRenderer.on('progress', (_e, p) => cb(p)),
+  onMenu: (cb) => ipcRenderer.on('menu', (_e, action) => cb(action)),
+});

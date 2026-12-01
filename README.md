@@ -1,0 +1,81 @@
+# Collageterest
+
+App de escritorio (Windows y macOS) para convertir tableros de Pinterest en collages listos para presentar, pensada para el research de UX/UI. Analiza las referencias y te da recomendaciones automáticas de maqueta, formato, color y curación.
+
+## Qué hace
+
+- **Carga tableros de Pinterest** pegando la URL (también secciones y enlaces `pin.it`). Puedes combinar varios tableros e importar tus propias capturas arrastrándolas a la ventana.
+- **Formatos de salida**: A5–A1, Carta y Tabloide (a 72/150/300 ppp), slides 16:9 y 4:3, QHD, 4K, frames de Figma (desktop, laptop, tablet, mobile), tablero FigJam/Miro, Dribbble, Behance, Instagram, Story, Pin, LinkedIn y X. También tamaño personalizado en px, mm, cm o pulgadas.
+- **7 maquetas**: Auto, Cuadrícula, Masonry, Filas justificadas, Mosaico con destacado, Bento y Moodboard libre. Puedes ajustar columnas, separación, márgenes, esquinas, marco polaroid, sombra, recorte o encaje, fondo, título, pies de foto, numeración, créditos y la tira de paleta.
+- **Análisis automático** de cada imagen: paleta (k-means en espacio Lab), luminosidad, saturación, contraste, temperatura, espacio en blanco, densidad visual y hash perceptual.
+- **Recomendaciones aplicables con un clic**:
+  - maqueta y orientación según las proporciones de las imágenes;
+  - formato demasiado pequeño o grande para el número de referencias;
+  - duplicados, imágenes con poca resolución para el DPI elegido y outliers cromáticos;
+  - ordenar por tono o por luminosidad, y un fondo armonizado con la paleta;
+  - insights de research: tendencia dark, composiciones aireadas o densas, patrones UX/UI detectados en los títulos (dashboard, onboarding, mobile, e-commerce, glassmorphism, bento…), huecos en el benchmark y dirección visual poco definida.
+- **Sistema de color propuesto**: paleta global, armonía cromática, roles (fondo, superficie, texto, primario, acento), pares accesibles WCAG y una sugerencia de tipografía.
+- **Exportación**: PNG, JPG, WebP y PDF (con el tamaño físico de página), a 0,5×, 1× o 2×. También informe HTML o Markdown con el collage, los insights y los enlaces a cada pin, design tokens (JSON W3C y variables CSS) y copia al portapapeles para pegar en Figma o Miro.
+- **Proyectos `.collage`** para guardar el trabajo y retomarlo. Las imágenes se guardan en caché local.
+
+## Descargar los instaladores
+
+Cada push a GitHub lanza el workflow **Build** (`.github/workflows/build.yml`), que:
+
+1. ejecuta los tests y un smoke test de la app Electron;
+2. genera en Windows `Collageterest-Setup-<versión>.exe` (instalador) y `Collageterest-Portable-<versión>.exe` (sin instalación);
+3. genera en macOS `Collageterest-<versión>-mac.dmg` y un `.zip`, ambos universales (Intel y Apple Silicon).
+
+Los ficheros se descargan desde la pestaña **Actions** del repositorio (run → *Artifacts*). Si subes un tag `v*` (por ejemplo `git tag v1.0.0 && git push --tags`), el workflow además crea una **Release** con los instaladores adjuntos.
+
+> **macOS:** la app no está firmada con un certificado de Apple Developer ni notarizada. La primera vez ábrela con clic derecho → *Abrir*. Si macOS dice que está dañada, ejecuta `xattr -cr /Applications/Collageterest.app`.
+>
+> **Windows:** SmartScreen puede avisar porque el ejecutable no está firmado: *Más información → Ejecutar de todas formas*.
+
+## Desarrollo
+
+Requisitos: Node.js 20 o superior.
+
+```bash
+npm install
+npm start          # abre la app
+npm run dev        # con DevTools
+npm test           # tests unitarios (maquetas, color, recomendaciones, Pinterest, PDF)
+npm run smoke      # arranca Electron, prueba análisis, maquetas y exportación, y se cierra
+```
+
+Para generar los instaladores en tu equipo:
+
+```bash
+npm run dist:win   # .exe (NSIS + portable); desde macOS/Linux necesita Wine
+npm run dist:mac   # .dmg + .zip; solo funciona en macOS
+```
+
+## Cómo se obtienen los pines
+
+| Modo | Qué carga | Requisitos |
+|---|---|---|
+| **Auto** | Intenta *Tablero completo* y, si falla, usa el RSS | — |
+| **Tablero completo** | Todos los pines de un tablero o sección pública (hasta el límite que fijes) | Tablero público. Usa los endpoints web de Pinterest, que no están documentados y pueden cambiar. |
+| **RSS** | Los ~25–50 pines más recientes | Tablero público. Es el modo más estable. |
+| **API oficial** | Tus tableros, incluidos los privados | Un token de acceso de [developers.pinterest.com](https://developers.pinterest.com/apps/) con `boards:read` y `pins:read`. El token se guarda cifrado con el llavero del sistema. |
+
+Usa el contenido de Pinterest para research interno y respeta los derechos de autor de las imágenes. El informe exportado incluye el enlace a cada pin para dar crédito a la fuente.
+
+## Estructura
+
+```
+src/main/main.cjs        Proceso principal: ventana, menú, IPC, descargas con caché, protocolo app://
+src/main/preload.cjs     API segura expuesta al renderer (contextIsolation + sandbox)
+src/main/pinterest.cjs   Lectura de tableros (web pública, RSS, API v5)
+src/renderer/app.js      Interfaz y estado
+src/renderer/lib/        Lógica pura y testeable:
+  formats.js             formatos, unidades y DPI
+  layouts.js             algoritmos de maquetación
+  color.js               color (Lab, WCAG, k-means, dHash, armonías)
+  keywords.js            palabras clave y taxonomía de patrones UX/UI
+  recommend.js           motor de recomendaciones
+  render.js              dibujo del collage en canvas
+  exporters.js           PDF, informes y design tokens
+test/                    tests con node:test
+```
