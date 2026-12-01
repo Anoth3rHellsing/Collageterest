@@ -26,7 +26,7 @@ Cada push a GitHub lanza el workflow **Build** (`.github/workflows/build.yml`), 
 2. genera en Windows `Collageterest-Setup-<versión>.exe` (instalador) y `Collageterest-Portable-<versión>.exe` (sin instalación);
 3. genera en macOS `Collageterest-<versión>-mac.dmg` y un `.zip`, ambos universales (Intel y Apple Silicon).
 
-Los ficheros se descargan desde la pestaña **Actions** del repositorio (run → *Artifacts*). Si subes un tag `v*` (por ejemplo `git tag v1.0.0 && git push --tags`), el workflow además crea una **Release** con los instaladores adjuntos.
+**Releases:** en cada push a la rama principal, si todavía no existe la release `v<versión de package.json>`, el workflow la crea con dos ejecutables: `Collageterest-Setup-<versión>.exe` (Windows) y `Collageterest-<versión>-mac.dmg` (macOS). Para publicar una versión nueva, sube el número de `version` en `package.json`. También se puede lanzar a mano desde *Actions → Build → Run workflow* o empujando un tag `v*`. El resto de ficheros (el `.exe` portable y el `.zip` de macOS) están en los *Artifacts* de cada run.
 
 > **macOS:** la app no está firmada con un certificado de Apple Developer ni notarizada. La primera vez ábrela con clic derecho → *Abrir*. Si macOS dice que está dañada, ejecuta `xattr -cr /Applications/Collageterest.app`.
 >
