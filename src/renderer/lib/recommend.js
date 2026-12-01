@@ -205,7 +205,9 @@ export function analyzeCollection(allItems, ctx = {}) {
   const area = { x: 0, y: 0, w: size.width, h: size.height };
   const auto = pickAutoLayout(aspects, area);
   const currentLayout = ctx.settings?.layout;
-  if (currentLayout && currentLayout !== 'auto' && currentLayout !== auto.layout) {
+  if (currentLayout === 'free') {
+    // composición hecha a mano: no se sugiere cambiar de maqueta
+  } else if (currentLayout && currentLayout !== 'auto' && currentLayout !== auto.layout) {
     recs.push({
       id: 'layout',
       type: 'layout',

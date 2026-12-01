@@ -65,3 +65,84 @@ test('maquetas con una sola imagen o ninguna', () => {
     assert.equal(computeLayout(id, [1.2], area, { gap: 5 }).length, 1);
   }
 });
+
+import { resizeRect, cropResize, panCrop, zoomCrop, coverCrop, snapMove, toLocal, toWorld, frameRect, entryFromRect, rotationFromPointer } from '../src/renderer/lib/freeform.js';
+import { removeBackground } from '../src/renderer/lib/cutout.js';
+
+const close = (a, b, eps = 0.5) => Math.abs(a - b) <= eps;
+
+test('freeform: entrada ↔ rectángulo y coordenadas locales con rotación', () => {
+  const r = { x: 100, y: 50, w: 200, h: 100, rotation: 30 };
+  const e = entryFromRect(r, 1000, 800, 3);
+  const back = frameRect(e, 1000, 800);
+  ['x', 'y', 'w', 'h', 'rotation'].forEach((k) => assert.ok(close(back[k], r[k], 1e-6)));
+  const w = toWorld(20, 10, r);
+  const l = toLocal(w.x, w.y, r);
+  assert.ok(close(l.x, 20, 1e-9) && close(l.y, 10, 1e-9));
+});
+
+test('freeform: escalar desde una esquina deja fija la opuesta (también girado)', () => {
+  for (const rotation of [0, 37]) {
+    const r = { x: 100, y: 100, w: 200, h: 100, rotation };
+    const anchor = toWorld(0, 0, r); // esquina nw fija al tirar de se
+    const target = toWorld(300, 150, r);
+    const n = resizeRect(r, 'se', target.x, target.y, { keepAspect: true });
+    assert.ok(close(n.w / n.h, 2, 1e-6), 'mantiene proporción');
+    assert.ok(close(n.w, 300));
+    const a2 = toWorld(0, 0, n);
+    assert.ok(close(a2.x, anchor.x) && close(a2.y, anchor.y), `ancla fija (rot ${rotation})`);
+  }
+});
+
+test('freeform: recortar un lado no escala la imagen', () => {
+  const r = { x: 0, y: 0, w: 400, h: 300, rotation: 0 };
+  const crop = { x: 0, y: 0, w: 1, h: 1 };
+  const { rect, crop: c } = cropResize(r, crop, 'w', 100, 150, 800, 600);
+  assert.ok(close(rect.w, 300) && close(rect.x, 100));
+  assert.ok(close(c.x, 0.25, 1e-9) && close(c.w, 0.75, 1e-9));
+  // escala px/px de imagen constante
+  assert.ok(close(rect.w / (c.w * 800), 400 / 800, 1e-9));
+  // no se puede ampliar más allá de la imagen
+  const out = cropResize(r, crop, 'e', 900, 150, 800, 600);
+  assert.ok(close(out.rect.w, 400) && close(out.crop.w, 1, 1e-9));
+});
+
+test('freeform: mover y acercar el recorte sin salir de la imagen', () => {
+  const c = { x: 0.2, y: 0.2, w: 0.5, h: 0.5 };
+  assert.deepEqual(panCrop(c, 1, -1), { x: 0.5, y: 0, w: 0.5, h: 0.5 });
+  const z = zoomCrop(c, 2);
+  assert.ok(close(z.w, 0.25, 1e-9) && close(z.x, 0.325, 1e-9));
+  const zo = zoomCrop(c, 0.1);
+  assert.ok(zo.w <= 1 && zo.h <= 1 && zo.x >= 0 && zo.y >= 0);
+  const cov = coverCrop(1000, 500, 1); // imagen 2:1 en marco cuadrado
+  assert.ok(close(cov.w, 0.5, 1e-9) && close(cov.h, 1, 1e-9) && close(cov.x, 0.25, 1e-9));
+});
+
+test('freeform: imán a bordes y centro', () => {
+  const snap = snapMove({ x: 497, y: 10, w: 100, h: 50, rotation: 0 }, [], 1000, 800, 6);
+  assert.equal(snap.dx, 3);
+  assert.deepEqual(snap.guides[0], { type: 'v', pos: 500 });
+  assert.equal(snapMove({ x: 300, y: 300, w: 100, h: 50, rotation: 0 }, [], 1000, 800, 6).guides.length, 0);
+});
+
+test('freeform: rotación con pasos', () => {
+  const r = { x: 0, y: 0, w: 100, h: 100, rotation: 0 };
+  assert.ok(close(rotationFromPointer(r, 150, 50), 90, 1e-9));
+  assert.equal(rotationFromPointer(r, 150, 58, { step: 15 }), 90);
+});
+
+test('quitar fondo: elimina el fondo uniforme y conserva el objeto', () => {
+  const w = 40;
+  const h = 30;
+  const d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const inObj = x >= 10 && x < 30 && y >= 8 && y < 22;
+    const i = (y * w + x) * 4;
+    d.set(inObj ? [120, 60, 20, 255] : [245, 244, 240 + (x % 3), 255], i);
+  }
+  const res = removeBackground(d, w, h);
+  assert.equal(res.data[3], 0, 'esquina transparente');
+  assert.equal(res.data[(15 * w + 20) * 4 + 3], 255, 'centro del objeto opaco');
+  assert.deepEqual(res.bbox, { x: 10, y: 8, w: 20, h: 14 });
+  assert.ok(close(res.removed, 1 - (20 * 14) / (w * h), 1e-9));
+});

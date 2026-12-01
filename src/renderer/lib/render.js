@@ -3,6 +3,7 @@
 import { computeLayout, pickAutoLayout } from './layouts.js';
 import { bestTextOn, hexToRgb } from './color.js';
 import { sortItems } from './recommend.js';
+import { cropOf, frameRect, defaultEntry, toLocal, FULL_CROP } from './freeform.js';
 
 export const FONT_STACK = '"Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif';
 
@@ -46,7 +47,7 @@ export function unitFor(width, height) {
 /**
  * Calcula la composición (sin dibujar). Devuelve áreas y rectángulos.
  */
-export function planCollage(items, settings, size, palette = []) {
+export function planCollage(items, settings, size, palette = [], free = null) {
   const W = size.width;
   const H = size.height;
   const u = unitFor(W, H);
@@ -85,6 +86,19 @@ export function planCollage(items, settings, size, palette = []) {
   const area = { x: pad, y: top, w: W - pad * 2, h: Math.max(10, bottom - top) };
   let ordered = sortItems(items, settings.sort, settings.seed);
   let layoutId = settings.layout;
+  const captionH = settings.showCaptions ? 13 * u * 1.9 : 0;
+  if (layoutId === 'free') {
+    // Modo libre: cada imagen en la posición que el usuario le dio con el ratón.
+    const entries = free || {};
+    let maxZ = Object.values(entries).reduce((m, e) => Math.max(m, e.z || 0), 0);
+    const cells = ordered.map((it, i) => {
+      const entry = entries[it.id] || defaultEntry(it, W, H, i, ++maxZ);
+      const r = frameRect(entry, W, H);
+      return { item: it, rect: r, img: { x: r.x, y: r.y, w: r.w, h: Math.max(4, r.h - captionH) }, number: i + 1, free: true };
+    });
+    cells.sort((a, b) => a.rect.z - b.rect.z);
+    return { W, H, u, area, header, paletteBox, credits, cells, layoutId, autoReason: null, textColor, captionH };
+  }
   const aspectsRaw = ordered.map((it) => (it.w && it.h ? it.w / it.h : 1));
   let autoReason = null;
   if (layoutId === 'auto') {
@@ -105,7 +119,6 @@ export function planCollage(items, settings, size, palette = []) {
     rotation: settings.rotation,
     evenBottom: settings.evenBottom,
   });
-  const captionH = settings.showCaptions ? 13 * u * 1.9 : 0;
   const cells = rects.map((r) => {
     const it = ordered[r.index];
     const img = { x: r.x, y: r.y, w: r.w, h: Math.max(4, r.h - captionH) };
@@ -122,21 +135,34 @@ function roundRectPath(ctx, x, y, w, h, r) {
   else ctx.rect(x, y, w, h);
 }
 
-function drawImageFit(ctx, bitmap, srcW, srcH, x, y, w, h, fit) {
-  if (fit === 'contain') {
-    const s = Math.min(w / srcW, h / srcH);
-    const dw = srcW * s;
-    const dh = srcH * s;
-    ctx.drawImage(bitmap, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
-    return;
+/**
+ * Dibuja la región recortada de una imagen dentro de un rectángulo.
+ * crop: recorte normalizado del item. flip: espejo horizontal.
+ */
+export function drawImageFit(ctx, bitmap, srcW, srcH, x, y, w, h, fit, crop = FULL_CROP, flip = false) {
+  const rx = crop.x * srcW;
+  const ry = crop.y * srcH;
+  const rw = crop.w * srcW;
+  const rh = crop.h * srcH;
+  if (flip) {
+    ctx.save();
+    ctx.translate(x * 2 + w, 0);
+    ctx.scale(-1, 1);
   }
-  const s = Math.max(w / srcW, h / srcH);
-  const sw = w / s;
-  const sh = h / s;
-  // recorte centrado, ligeramente sesgado hacia arriba (donde suele estar el contenido en capturas UI)
-  const sx = (srcW - sw) / 2;
-  const sy = (srcH - sh) * (srcH > srcW ? 0.3 : 0.5);
-  ctx.drawImage(bitmap, sx, sy, sw, sh, x, y, w, h);
+  if (fit === 'contain') {
+    const s = Math.min(w / rw, h / rh);
+    const dw = rw * s;
+    const dh = rh * s;
+    ctx.drawImage(bitmap, rx, ry, rw, rh, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  } else {
+    const s = Math.max(w / rw, h / rh);
+    const sw = w / s;
+    const sh = h / s;
+    // sin recorte manual: centrado y algo sesgado hacia arriba (donde suele estar el contenido en capturas UI)
+    const bias = crop === FULL_CROP && rh > rw ? 0.3 : 0.5;
+    ctx.drawImage(bitmap, rx + (rw - sw) / 2, ry + (rh - sh) * bias, sw, sh, x, y, w, h);
+  }
+  if (flip) ctx.restore();
 }
 
 function ellipsize(ctx, text, maxW) {
@@ -189,7 +215,12 @@ export function drawCollage(ctx, plan, settings, { highlightId = null, flaggedId
   const frame = settings.frame * u;
   for (const cell of plan.cells) {
     const { item, rect, img } = cell;
-    const bitmap = item.bitmap;
+    const cut = !!(item.edit?.cutout && item.cutBitmap);
+    const bitmap = cut ? item.cutBitmap : item.bitmap;
+    const crop = cropOf(item);
+    const flip = !!item.edit?.flip;
+    // en modo libre la imagen llena su marco tal cual (el usuario ya eligió el recorte)
+    const fit = cell.free ? 'cover' : settings.fit;
     ctx.save();
     const cx = rect.x + rect.w / 2;
     const cy = rect.y + rect.h / 2;
@@ -198,7 +229,7 @@ export function drawCollage(ctx, plan, settings, { highlightId = null, flaggedId
       ctx.rotate((rect.rotation * Math.PI) / 180);
       ctx.translate(-cx, -cy);
     }
-    if (settings.shadow || frame > 0) {
+    if (!cut && (settings.shadow || frame > 0)) {
       ctx.save();
       if (settings.shadow) {
         ctx.shadowColor = 'rgba(0,0,0,0.28)';
@@ -210,20 +241,31 @@ export function drawCollage(ctx, plan, settings, { highlightId = null, flaggedId
       ctx.fill();
       ctx.restore();
     }
-    const ix = img.x + frame;
-    const iy = img.y + frame;
-    const iw = Math.max(1, img.w - frame * 2);
-    const ih = Math.max(1, img.h - frame * (plan.captionH ? 1 : 2));
-    roundRectPath(ctx, ix, iy, iw, ih, radius);
+    const fr = cut ? 0 : frame;
+    const ix = img.x + fr;
+    const iy = img.y + fr;
+    const iw = Math.max(1, img.w - fr * 2);
+    const ih = Math.max(1, img.h - fr * (plan.captionH ? 1 : 2));
     ctx.save();
-    ctx.clip();
-    if (bitmap) {
-      if (settings.fit === 'contain') {
+    if (cut) {
+      // imagen recortada sin fondo: sin esquinas ni marco; la sombra sigue la silueta
+      if (settings.shadow) {
+        ctx.shadowColor = 'rgba(0,0,0,0.32)';
+        ctx.shadowBlur = 16 * u;
+        ctx.shadowOffsetY = 6 * u;
+      }
+      drawImageFit(ctx, bitmap, item.w, item.h, ix, iy, iw, ih, fit === 'cover' && !cell.free ? 'contain' : fit, crop, flip);
+    } else if (bitmap) {
+      roundRectPath(ctx, ix, iy, iw, ih, radius);
+      ctx.clip();
+      if (fit === 'contain') {
         ctx.fillStyle = 'rgba(127,127,127,0.08)';
         ctx.fillRect(ix, iy, iw, ih);
       }
-      drawImageFit(ctx, bitmap, item.w, item.h, ix, iy, iw, ih, settings.fit);
+      drawImageFit(ctx, bitmap, item.w, item.h, ix, iy, iw, ih, fit, crop, flip);
     } else {
+      roundRectPath(ctx, ix, iy, iw, ih, radius);
+      ctx.clip();
       ctx.fillStyle = item.analysis?.palette?.[0]?.hex || item.dominantColor || '#cccccc';
       ctx.fillRect(ix, iy, iw, ih);
     }
@@ -246,7 +288,7 @@ export function drawCollage(ctx, plan, settings, { highlightId = null, flaggedId
       ctx.fillStyle = frame > 0 ? '#222' : plan.textColor;
       ctx.globalAlpha = 0.85;
       const label = item.title || item.board || item.fileName || '';
-      ctx.fillText(ellipsize(ctx, label, rect.w - frame * 2), rect.x + frame, img.y + img.h + 13 * u * 1.25);
+      ctx.fillText(ellipsize(ctx, label, rect.w - fr * 2), rect.x + fr, img.y + img.h + 13 * u * 1.25);
       ctx.globalAlpha = 1;
     }
     if (highlightId === item.id || (flaggedIds && flaggedIds.has(item.id))) {
@@ -296,11 +338,12 @@ export function drawCollage(ctx, plan, settings, { highlightId = null, flaggedId
   ctx.restore();
 }
 
-/** Busca la celda bajo un punto (coordenadas del lienzo de salida). */
+/** Busca la celda bajo un punto (coordenadas del lienzo de salida), teniendo en cuenta la rotación. */
 export function hitTest(plan, x, y) {
   for (let i = plan.cells.length - 1; i >= 0; i--) {
     const { rect } = plan.cells[i];
-    if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) return plan.cells[i];
+    const l = toLocal(x, y, rect);
+    if (l.x >= 0 && l.y >= 0 && l.x <= rect.w && l.y <= rect.h) return plan.cells[i];
   }
   return null;
 }

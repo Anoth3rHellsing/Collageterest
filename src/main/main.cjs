@@ -173,7 +173,19 @@ function buildMenu() {
         isMac ? { role: 'close', label: 'Cerrar' } : { role: 'quit', label: 'Salir' },
       ],
     },
-    { label: 'Edición', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    {
+      label: 'Edición',
+      submenu: [
+        // deshacer/rehacer los gestiona el renderer (collage o campo de texto según el foco)
+        { label: 'Deshacer', accelerator: 'CmdOrCtrl+Z', click: () => sendToRenderer('menu', 'undo') },
+        { label: 'Rehacer', accelerator: isMac ? 'Cmd+Shift+Z' : 'Ctrl+Y', click: () => sendToRenderer('menu', 'redo') },
+        { type: 'separator' },
+        { role: 'cut', label: 'Cortar' },
+        { role: 'copy', label: 'Copiar' },
+        { role: 'paste', label: 'Pegar' },
+        { role: 'selectAll', label: 'Seleccionar todo' },
+      ],
+    },
     {
       label: 'Ver',
       submenu: [

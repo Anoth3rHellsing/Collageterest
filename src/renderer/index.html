@@ -101,7 +101,7 @@
                 <option value="flagged">Con avisos</option>
               </select>
             </div>
-            <p class="hint">Clic: incluir/descartar · ★: destacada · Arrastra para reordenar · Doble clic: abrir pin</p>
+            <p class="hint">Clic: incluir/descartar · ★: destacada · Arrastra para reordenar o suéltala en el lienzo · Doble clic: abrir pin</p>
           </div>
           <div class="library-grid" id="libraryGrid"></div>
           <div class="empty small" id="libraryEmpty">Aún no hay imágenes.</div>
@@ -113,14 +113,31 @@
         <div class="stage-toolbar">
           <span id="sizeLabel" class="muted">—</span>
           <span id="layoutLabel" class="pill" hidden></span>
+          <button class="btn small ghost icon" id="undoBtn" title="Deshacer (Ctrl/Cmd+Z)" disabled>↶</button>
+          <button class="btn small ghost icon" id="redoBtn" title="Rehacer (Ctrl/Cmd+Mayús+Z)" disabled>↷</button>
           <span class="spacer"></span>
           <button class="btn small ghost" id="zoomOut" title="Alejar">−</button>
           <span id="zoomLabel" class="muted mono">Ajustar</span>
           <button class="btn small ghost" id="zoomIn" title="Acercar">+</button>
           <button class="btn small ghost" id="zoomFit" title="Ajustar a la ventana">Ajustar</button>
         </div>
+        <div class="item-tools" id="itemTools" hidden>
+            <button class="btn small" data-tool="crop" title="Recortar y encuadrar (doble clic en la imagen)">Recortar</button>
+            <button class="btn small" data-tool="cutout" title="Quita el fondo liso que rodea al objeto">Quitar fondo</button>
+            <label class="tol" id="tolWrap" title="Tolerancia del fondo: más alto quita más" hidden>
+              <span>Tolerancia</span><input type="range" id="cutTol" min="5" max="110" step="1" />
+            </label>
+            <button class="btn small" data-tool="flip" title="Voltear horizontal">Voltear</button>
+            <button class="btn small" data-tool="front" title="Traer al frente ( ] )">Al frente</button>
+            <button class="btn small" data-tool="back" title="Enviar atrás ( [ )">Atrás</button>
+            <button class="btn small" data-tool="reset" title="Quitar recorte, volteo y fondo">Restablecer</button>
+            <button class="btn small danger" data-tool="remove" title="Quitar del collage (Supr)">Quitar</button>
+          </div>
         <div class="canvas-wrap" id="canvasWrap">
-          <canvas id="preview"></canvas>
+          <div class="canvas-stage" id="canvasStage" hidden>
+            <canvas id="preview"></canvas>
+            <div class="overlay" id="overlay"></div>
+          </div>
           <div class="empty-state" id="emptyState">
             <div class="empty-art" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
             <h2>Empieza con un tablero</h2>
@@ -185,6 +202,24 @@
             </label>
             <div class="row" data-for="moodboard bento">
               <button class="btn small block" id="reshuffle" type="button">Barajar composición</button>
+            </div>
+            <div class="free-help" data-for="free">
+              <p class="hint">
+                <b>Arrastra</b> para mover (con imán; <kbd>Alt</kbd> lo desactiva) · <b>esquinas</b> para escalar · <b>círculo</b> para girar ·
+                <b>doble clic</b> para recortar · <b>clic derecho</b> para más opciones · arrastra miniaturas de la Biblioteca al lienzo.
+              </p>
+              <div class="row">
+                <select id="reseedFrom" title="Recolocar todas las imágenes partiendo de una maqueta">
+                  <option value="auto">Auto</option>
+                  <option value="grid">Cuadrícula</option>
+                  <option value="masonry">Masonry</option>
+                  <option value="justified">Filas</option>
+                  <option value="hero">Mosaico</option>
+                  <option value="bento">Bento</option>
+                  <option value="moodboard">Moodboard</option>
+                </select>
+                <button class="btn small" id="reseedBtn" type="button">Recolocar todo</button>
+              </div>
             </div>
             <label class="field">
               <span>Orden</span>

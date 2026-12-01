@@ -4,6 +4,9 @@ import { analyzeCollection, aggregatePalette } from './lib/recommend.js';
 import { planCollage, drawCollage, hitTest, DEFAULT_SETTINGS } from './lib/render.js';
 import { decodeImage, analyzeBitmap, nextFrame } from './lib/analysis.js';
 import { buildPdf, buildTokens, buildMarkdownReport, buildHtmlReport } from './lib/exporters.js';
+import { seedFromCells, defaultEntry, entryFromRect, frameRect, cropOf } from './lib/freeform.js';
+import { removeBackground } from './lib/cutout.js';
+import { createEditor } from './editor.js';
 
 const api = window.api;
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -23,7 +26,10 @@ const state = {
   dirty: false,
   order: 0,
   busy: false,
+  free: null, // posiciones del modo «A mano»: { [itemId]: entrada libre }
+  cropping: null, // id de la imagen que se está recortando
 };
+let editor = null;
 
 function loadSettings() {
   try {
@@ -113,13 +119,16 @@ function renderPreview() {
   const wrap = $('#canvasWrap');
   const canvas = $('#preview');
   $('#emptyState').hidden = state.items.length > 0;
-  canvas.hidden = state.items.length === 0;
+  $('#canvasStage').hidden = state.items.length === 0;
   if (!state.items.length) {
     state.plan = null;
     $('#layoutLabel').hidden = true;
+    editor?.update();
+    updateItemTools();
     return;
   }
-  const plan = planCollage(items, state.settings, size, currentPalette());
+  if (state.settings.layout === 'free') ensureFreeEntries(items, size);
+  const plan = planCollage(items, state.settings, size, currentPalette(), state.free);
   state.plan = plan;
   const label = LAYOUTS.find((l) => l.id === plan.layoutId)?.label || plan.layoutId;
   $('#layoutLabel').hidden = false;
@@ -142,8 +151,215 @@ function renderPreview() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.scale(canvas.width / size.width, canvas.height / size.height);
   ctx.imageSmoothingQuality = 'high';
-  drawCollage(ctx, plan, state.settings, { highlightId: state.activeId, flaggedIds: state.hoverRecIds });
+  drawCollage(ctx, plan, state.settings, { flaggedIds: state.hoverRecIds });
+  editor?.drawCropGhost(ctx);
   state.previewScale = canvas.width / size.width / dpr;
+  editor?.update();
+  updateItemTools();
+}
+
+// ---------------------------------------------------------------- modo «A mano»
+/** Pasa a edición libre partiendo de las posiciones de una maqueta (por defecto, la actual). */
+function enterFree(fromLayout) {
+  const size = currentSize();
+  let plan = state.plan;
+  if (fromLayout || !plan || plan.layoutId === 'free') {
+    plan = planCollage(selectedItems(), { ...state.settings, layout: fromLayout || 'auto' }, size, currentPalette());
+  }
+  state.free = seedFromCells(plan.cells, size.width, size.height);
+  state.settings.layout = 'free';
+  persistSettings();
+  markDirty();
+  syncDesignPanel();
+  state.plan = planCollage(selectedItems(), state.settings, size, currentPalette(), state.free);
+  if (!fromLayout) toast('Modo «A mano»: arrastra, escala, gira y recorta cada imagen. Ctrl/Cmd+Z deshace.', 'info', 4500);
+  scheduleRender({ analysis: false });
+}
+
+function ensureFreeEntries(items, size) {
+  if (!state.free) {
+    const plan = planCollage(items, { ...state.settings, layout: 'auto' }, size, currentPalette());
+    state.free = seedFromCells(plan.cells, size.width, size.height);
+  }
+  let maxZ = Object.values(state.free).reduce((m, e) => Math.max(m, e.z || 0), 0);
+  items.forEach((it, i) => {
+    if (!state.free[it.id]) state.free[it.id] = defaultEntry(it, size.width, size.height, i, ++maxZ);
+  });
+}
+
+function selectItem(id) {
+  if (state.cropping && state.cropping !== id) editor?.finishCrop();
+  state.activeId = id;
+  if (id) {
+    renderLibrary();
+    $(`.thumb[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' });
+  }
+  scheduleRender({ analysis: false });
+}
+
+// --- quitar fondo ---
+async function ensureCutBitmap(item) {
+  const tol = item.edit?.cutTol ?? 38;
+  if (item.cutBitmap && item.cutTolUsed === tol) return item.cutInfo;
+  const c = new OffscreenCanvas(item.w, item.h);
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(item.bitmap, 0, 0);
+  const img = g.getImageData(0, 0, item.w, item.h);
+  const res = removeBackground(img.data, item.w, item.h, { tolerance: tol });
+  item.cutBitmap?.close?.();
+  item.cutBitmap = await createImageBitmap(new ImageData(res.data, item.w, item.h));
+  item.cutTolUsed = tol;
+  item.cutInfo = { removed: res.removed, bbox: res.bbox };
+  return item.cutInfo;
+}
+
+/** Ajusta el recorte a la silueta tras quitar el fondo, manteniendo la escala en modo libre. */
+function trimToSilhouette(item, bbox) {
+  const m = 0.01;
+  const crop = {
+    x: Math.max(0, bbox.x / item.w - m),
+    y: Math.max(0, bbox.y / item.h - m),
+    w: 0,
+    h: 0,
+  };
+  crop.w = Math.min(1 - crop.x, bbox.w / item.w + 2 * m);
+  crop.h = Math.min(1 - crop.y, bbox.h / item.h + 2 * m);
+  const old = cropOf(item);
+  const entry = state.free?.[item.id];
+  if (state.settings.layout === 'free' && entry) {
+    const size = currentSize();
+    const r = frameRect(entry, size.width, size.height);
+    const k = r.w / (old.w * item.w);
+    const w = crop.w * item.w * k;
+    const h = crop.h * item.h * k;
+    state.free[item.id] = entryFromRect({ x: r.x + r.w / 2 - w / 2, y: r.y + r.h / 2 - h / 2, w, h, rotation: r.rotation }, size.width, size.height, entry.z);
+  }
+  item.edit.crop = crop;
+}
+
+async function toggleCutout(id) {
+  const item = state.items.find((it) => it.id === id);
+  if (!item?.bitmap) return;
+  item.edit = item.edit || {};
+  if (item.edit.cutout) {
+    item.edit.cutout = false;
+    commitEdit();
+    return;
+  }
+  status('Quitando el fondo…');
+  await nextFrame();
+  const info = await ensureCutBitmap(item);
+  if (info.removed < 0.01) {
+    status('Listo.');
+    return toast('No se encontró un fondo liso alrededor de esta imagen. Funciona mejor con objetos sobre fondo uniforme.', 'error', 5000);
+  }
+  item.edit.cutout = true;
+  trimToSilhouette(item, info.bbox);
+  status(`Fondo quitado (${Math.round(info.removed * 100)} % de la imagen). Ajusta la tolerancia si sobra o falta.`);
+  commitEdit();
+}
+
+async function ensureCutBitmaps() {
+  const pending = state.items.filter((it) => it.edit?.cutout && it.bitmap && (!it.cutBitmap || it.cutTolUsed !== (it.edit.cutTol ?? 38)));
+  for (const it of pending) await ensureCutBitmap(it);
+  if (pending.length) scheduleRender({ analysis: false });
+}
+
+// --- barra de herramientas de la imagen seleccionada ---
+function updateItemTools() {
+  const it = state.activeId && state.items.find((x) => x.id === state.activeId && x.selected);
+  $('#itemTools').hidden = !it;
+  $('#undoBtn').disabled = hist.idx <= 0;
+  $('#redoBtn').disabled = hist.idx >= hist.stack.length - 1;
+  if (!it) return;
+  $('[data-tool="crop"]').classList.toggle('on', state.cropping === it.id);
+  $('[data-tool="crop"]').textContent = state.cropping === it.id ? 'Terminar recorte' : 'Recortar';
+  $('[data-tool="cutout"]').classList.toggle('on', !!it.edit?.cutout);
+  $('[data-tool="cutout"]').textContent = it.edit?.cutout ? 'Restaurar fondo' : 'Quitar fondo';
+  $('#tolWrap').hidden = !it.edit?.cutout;
+  $('#cutTol').value = it.edit?.cutTol ?? 38;
+  $('[data-tool="flip"]').classList.toggle('on', !!it.edit?.flip);
+}
+
+function setupItemTools() {
+  $$('[data-tool]').forEach((b) => b.addEventListener('click', () => editor.run(b.dataset.tool)));
+  let tolTimer;
+  $('#cutTol').addEventListener('input', (e) => {
+    const it = state.items.find((x) => x.id === state.activeId);
+    if (!it?.edit?.cutout) return;
+    it.edit.cutTol = Number(e.target.value);
+    clearTimeout(tolTimer);
+    tolTimer = setTimeout(async () => {
+      const info = await ensureCutBitmap(it);
+      trimToSilhouette(it, info.bbox);
+      commitEdit();
+    }, 150);
+  });
+  $('#undoBtn').onclick = undo;
+  $('#redoBtn').onclick = redo;
+}
+
+// --- deshacer / rehacer ---
+const hist = { stack: [], idx: -1 };
+const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
+
+function snapshot() {
+  const edits = {};
+  const selected = {};
+  for (const it of state.items) {
+    edits[it.id] = clone(it.edit) || null;
+    selected[it.id] = it.selected;
+  }
+  return { layout: state.settings.layout, free: clone(state.free), edits, selected };
+}
+
+function commitHistory() {
+  hist.stack = hist.stack.slice(0, hist.idx + 1);
+  hist.stack.push(snapshot());
+  if (hist.stack.length > 120) hist.stack.shift();
+  hist.idx = hist.stack.length - 1;
+  updateItemTools();
+}
+
+function resetHistory() {
+  hist.stack = [];
+  hist.idx = -1;
+  commitHistory();
+}
+
+function applySnapshot(snap) {
+  state.settings.layout = snap.layout;
+  state.free = clone(snap.free);
+  for (const it of state.items) {
+    if (it.id in snap.edits) it.edit = clone(snap.edits[it.id]) || undefined;
+    if (it.id in snap.selected) it.selected = snap.selected[it.id];
+  }
+  state.cropping = null;
+  persistSettings();
+  markDirty();
+  syncDesignPanel();
+  renderLibrary();
+  ensureCutBitmaps();
+  scheduleRender();
+}
+
+function undo() {
+  if (hist.idx <= 0) return toast('Nada que deshacer.');
+  hist.idx--;
+  applySnapshot(hist.stack[hist.idx]);
+}
+function redo() {
+  if (hist.idx >= hist.stack.length - 1) return toast('Nada que rehacer.');
+  hist.idx++;
+  applySnapshot(hist.stack[hist.idx]);
+}
+
+/** Cambio hecho desde el editor: se guarda en el historial y se recalcula. */
+function commitEdit() {
+  markDirty();
+  commitHistory();
+  renderLibrary();
+  scheduleRender();
 }
 
 // ---------------------------------------------------------------- análisis y recomendaciones
@@ -421,9 +637,8 @@ function setupLibrary() {
     if (!it || it.status !== 'ready') return;
     it.selected = !it.selected;
     state.activeId = it.id;
-    markDirty();
-    renderLibrary();
-    scheduleRender();
+    if (!it.selected && state.cropping === it.id) state.cropping = null;
+    commitEdit();
   });
   grid.addEventListener('dblclick', (e) => {
     const el = e.target.closest('.thumb');
@@ -435,7 +650,7 @@ function setupLibrary() {
     if (!el) return;
     dragId = el.dataset.id;
     el.classList.add('dragging');
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
     e.dataTransfer.setData('text/x-collage-item', dragId);
   });
   grid.addEventListener('dragend', () => {
@@ -486,15 +701,18 @@ const LAYOUT_ICONS = {
   justified: '<rect x="2" y="2" width="11" height="6" rx="1.5"/><rect x="14" y="2" width="14" height="6" rx="1.5"/><rect x="2" y="9" width="7" height="6" rx="1.5"/><rect x="10" y="9" width="10" height="6" rx="1.5"/><rect x="21" y="9" width="7" height="6" rx="1.5"/><rect x="2" y="16" width="16" height="6" rx="1.5"/><rect x="19" y="16" width="9" height="6" rx="1.5"/>',
   hero: '<rect x="2" y="2" width="14" height="20" rx="1.5"/><rect x="17" y="2" width="11" height="6" rx="1.5"/><rect x="17" y="9" width="5" height="6" rx="1.5"/><rect x="23" y="9" width="5" height="6" rx="1.5"/><rect x="17" y="16" width="11" height="6" rx="1.5"/>',
   bento: '<rect x="2" y="2" width="12" height="12" rx="2"/><rect x="15" y="2" width="13" height="7" rx="2"/><rect x="15" y="10" width="6" height="4" rx="1.5"/><rect x="22" y="10" width="6" height="12" rx="2"/><rect x="2" y="15" width="19" height="7" rx="2"/>',
+  free: '<rect x="4" y="5" width="12" height="9" rx="1"/><rect x="13" y="10" width="10" height="11" rx="1" transform="rotate(8 18 15)"/><path d="M22 2l5 5-2 .6 2 3-1.4.9-2-3-1.6 1.5z" fill="currentColor"/>',
   moodboard: '<rect x="3" y="3" width="9" height="11" rx="1" transform="rotate(-6 7 8)"/><rect x="13" y="2" width="9" height="8" rx="1" transform="rotate(5 17 6)"/><rect x="18" y="11" width="9" height="10" rx="1" transform="rotate(-4 22 16)"/><rect x="5" y="14" width="10" height="8" rx="1" transform="rotate(4 10 18)"/>',
 };
-const SHORT_LAYOUT = { auto: 'Auto', grid: 'Cuadrícula', masonry: 'Masonry', justified: 'Filas', hero: 'Mosaico', bento: 'Bento', moodboard: 'Libre' };
+const SHORT_LAYOUT = { auto: 'Auto', grid: 'Cuadrícula', masonry: 'Masonry', justified: 'Filas', hero: 'Mosaico', bento: 'Bento', moodboard: 'Moodboard', free: 'A mano' };
 
 function setSetting(key, value, { render = true } = {}) {
+  if (key === 'layout' && value !== 'free') state.cropping = null;
   state.settings[key] = value;
   persistSettings();
   markDirty();
   syncDesignPanel();
+  if (key === 'layout') commitHistory();
   if (render) scheduleRender();
 }
 
@@ -534,7 +752,12 @@ function buildDesignPanel() {
     b.dataset.value = l.id;
     b.title = l.hint;
     b.innerHTML = `<svg viewBox="0 0 30 24" aria-hidden="true">${LAYOUT_ICONS[l.id]}</svg><span>${SHORT_LAYOUT[l.id]}</span>`;
-    b.onclick = () => setSetting('layout', l.id);
+    b.onclick = () => {
+      if (l.id === 'free' && !state.free) {
+        enterFree();
+        commitHistory();
+      } else setSetting('layout', l.id);
+    };
     lg.appendChild(b);
   }
 
@@ -561,6 +784,11 @@ function buildDesignPanel() {
     });
   }
   $('#reshuffle').onclick = () => setSetting('seed', Math.floor(Math.random() * 1e6));
+  $('#reseedBtn').onclick = () => {
+    if (!window.confirm('Se perderá la colocación a mano actual (puedes deshacer con Ctrl/Cmd+Z). ¿Continuar?')) return;
+    enterFree($('#reseedFrom').value);
+    commitHistory();
+  };
   syncDesignPanel();
 }
 
@@ -835,9 +1063,7 @@ function applyAction(a) {
     case 'deselect': {
       const ids = new Set(a.ids);
       state.items.forEach((it) => ids.has(it.id) && (it.selected = false));
-      markDirty();
-      renderLibrary();
-      scheduleRender();
+      commitEdit();
       toast(`${ids.size === 1 ? '1 imagen descartada' : `${ids.size} imágenes descartadas`}. Puedes recuperarlas en la Biblioteca.`);
       break;
     }
@@ -857,7 +1083,7 @@ async function renderFull(scale = 1) {
   const ctx = canvas.getContext('2d');
   ctx.scale(W / size.width, H / size.height);
   ctx.imageSmoothingQuality = 'high';
-  const plan = planCollage(selectedItems(), state.settings, size, currentPalette());
+  const plan = planCollage(selectedItems(), state.settings, size, currentPalette(), state.free);
   drawCollage(ctx, plan, state.settings);
   return { canvas, size, W, H };
 }
@@ -984,9 +1210,10 @@ function serializeProject() {
       items: [...state.items]
         .filter((it) => it.status === 'ready')
         .sort((a, b) => a.order - b.order)
-        .map(({ id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, order, w, h }) => ({
-          id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, order, width: w, height: h,
+        .map(({ id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, order, w, h, edit }) => ({
+          id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, order, width: w, height: h, edit: edit || null,
         })),
+      free: state.free,
     },
     null,
     2
@@ -1012,10 +1239,13 @@ function resetProject() {
     it.bitmap?.close?.();
     if (it.thumb) URL.revokeObjectURL(it.thumb);
   });
+  state.items.forEach((it) => it.cutBitmap?.close?.());
   state.items = [];
   state.sources = [];
   state.projectPath = null;
   state.activeId = null;
+  state.free = null;
+  state.cropping = null;
   state.order = 0;
   state.settings = { ...state.settings, title: '', subtitle: '', heroId: null };
   state.result = { summary: {}, recs: [] };
@@ -1025,6 +1255,7 @@ function resetProject() {
   renderInsights();
   syncDesignPanel();
   updateProjectName();
+  resetHistory();
   scheduleRender();
 }
 
@@ -1042,7 +1273,8 @@ async function openProject(file) {
   state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
   state.sources = data.sources || [];
   state.projectPath = f.path;
-  const items = (data.items || []).map((d) => makeItem(d));
+  const items = (data.items || []).map((d) => Object.assign(makeItem(d), { edit: d.edit || undefined }));
+  state.free = data.free || null;
   state.order = items.reduce((m, it) => Math.max(m, it.order + 1), 0);
   state.items = items;
   syncDesignPanel();
@@ -1060,6 +1292,8 @@ async function openProject(file) {
     }
   }
   const missing = items.filter((it) => it.status !== 'ready').length;
+  await ensureCutBitmaps();
+  resetHistory();
   state.dirty = false;
   updateProjectName();
   renderLibrary();
@@ -1084,6 +1318,10 @@ function setupPreviewInteractions() {
   };
   canvas.addEventListener('mousemove', (e) => {
     if (!state.plan) return;
+    if (editor?.isDragging() || state.cropping) {
+      tip.hidden = true;
+      return;
+    }
     const p = toCanvas(e);
     const cell = hitTest(state.plan, p.x, p.y);
     if (!cell) {
@@ -1100,22 +1338,7 @@ function setupPreviewInteractions() {
     tip.style.top = `${e.clientY + 14}px`;
   });
   canvas.addEventListener('mouseleave', () => (tip.hidden = true));
-  canvas.addEventListener('click', (e) => {
-    if (!state.plan) return;
-    const p = toCanvas(e);
-    const cell = hitTest(state.plan, p.x, p.y);
-    state.activeId = cell ? cell.item.id : null;
-    scheduleRender({ analysis: false });
-    if (cell) {
-      switchTab('left', 'library');
-      renderLibrary();
-      $(`.thumb[data-id="${CSS.escape(cell.item.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    }
-  });
-  canvas.addEventListener('dblclick', (e) => {
-    const cell = state.plan && hitTest(state.plan, ...Object.values(toCanvas(e)));
-    if (cell?.item.pinUrl) api.openExternal(cell.item.pinUrl);
-  });
+  canvas.addEventListener('pointerdown', () => (tip.hidden = true));
   const zoomStep = (dir) => {
     const size = currentSize();
     const wrap = $('#canvasWrap');
@@ -1237,6 +1460,9 @@ function setupActions(openExport) {
     copy: copyCollage,
     export: openExport,
     import: async () => importPaths(await api.pickImages()),
+    // Deshacer/rehacer del menú: en campos de texto actúan sobre el texto; si no, sobre el collage.
+    undo: () => (document.activeElement?.matches('input, textarea') ? document.execCommand('undo') : undo()),
+    redo: () => (document.activeElement?.matches('input, textarea') ? document.execCommand('redo') : redo()),
   };
   $$('[data-action]').forEach((b) => b.addEventListener('click', () => actions[b.dataset.action]?.()));
   api.onMenu((a) => actions[a]?.());
@@ -1262,15 +1488,16 @@ function setupActions(openExport) {
   });
   window.addEventListener('keydown', (e) => {
     if (e.target.closest('input, textarea, select')) return;
-    if ((e.key === 'Delete' || e.key === 'Backspace') && state.activeId) {
-      const it = state.items.find((x) => x.id === state.activeId);
-      if (it) {
-        it.selected = false;
-        markDirty();
-        renderLibrary();
-        scheduleRender();
-      }
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      return e.shiftKey ? redo() : undo();
     }
+    if (mod && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      return redo();
+    }
+    if (!mod && editor?.onKey(e)) e.preventDefault();
   });
   window.addEventListener('beforeunload', (e) => {
     if (state.dirty && state.items.length) e.returnValue = false;
@@ -1288,6 +1515,21 @@ async function init() {
   buildDesignPanel();
   setupLibrary();
   setupPreviewInteractions();
+  editor = createEditor({
+    state,
+    dom: { stage: $('#canvasStage'), canvas: $('#preview'), overlay: $('#overlay') },
+    size: currentSize,
+    plan: () => state.plan,
+    requestRender: () => scheduleRender({ analysis: false }),
+    commit: commitEdit,
+    enterFree: () => enterFree(),
+    select: selectItem,
+    toggleCutout,
+    openPin: (it) => api.openExternal(it.pinUrl),
+    status,
+  });
+  setupItemTools();
+  resetHistory();
   setupDragDrop();
   const openExport = setupExportDialog();
   setupActions(openExport);
@@ -1334,6 +1576,22 @@ window.__smokeCheck = async () => {
       if (plan.cells.length !== items.length) throw new Error(`layout ${layout}: ${plan.cells.length} celdas`);
     }
     out.steps.push('layouts');
+    // modo «A mano»: recorte, volteo y quitar fondo
+    {
+      const size = { width: 800, height: 600, dpi: 72, physical: null };
+      const base = planCollage(items, { ...DEFAULT_SETTINGS, layout: 'grid' }, size, []);
+      const free = seedFromCells(base.cells, 800, 600);
+      items[0].edit = { crop: { x: 0.1, y: 0.1, w: 0.5, h: 0.5 }, flip: true };
+      const info = await ensureCutBitmap(items[1]);
+      if (!(info.removed > 0.3)) throw new Error(`quitar fondo: ${info.removed}`);
+      items[1].edit = { cutout: true };
+      const settings = { ...DEFAULT_SETTINGS, layout: 'free', shadow: true };
+      const plan = planCollage(items, settings, size, [], free);
+      const cv = new OffscreenCanvas(800, 600);
+      drawCollage(cv.getContext('2d'), plan, settings);
+      if (plan.cells.length !== items.length || !plan.cells.every((c) => c.free)) throw new Error('modo libre');
+      out.steps.push(`free+cutout:${Math.round(info.removed * 100)}`);
+    }
     const cv = new OffscreenCanvas(400, 300);
     cv.getContext('2d').fillRect(0, 0, 10, 10);
     const jpg = new Uint8Array(await (await cv.convertToBlob({ type: 'image/jpeg' })).arrayBuffer());

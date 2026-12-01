@@ -10,6 +10,7 @@ export const LAYOUTS = [
   { id: 'hero', label: 'Mosaico con destacado', hint: 'Una imagen protagonista y el resto alrededor.' },
   { id: 'bento', label: 'Bento', hint: 'Bloques de distintos tamaños, estilo bento grid.' },
   { id: 'moodboard', label: 'Moodboard libre', hint: 'Composición orgánica con ligera rotación y solapes.' },
+  { id: 'free', label: 'A mano', hint: 'Arrastra, escala, gira, recorta y quita el fondo de cada imagen con el ratón.' },
 ];
 
 const safeAspect = (a) => (Number.isFinite(a) && a > 0.05 ? Math.min(Math.max(a, 0.2), 5) : 1);

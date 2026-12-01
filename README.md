@@ -6,7 +6,15 @@ App de escritorio (Windows y macOS) para convertir tableros de Pinterest en coll
 
 - **Carga tableros de Pinterest** pegando la URL (también secciones y enlaces `pin.it`). Puedes combinar varios tableros e importar tus propias capturas arrastrándolas a la ventana.
 - **Formatos de salida**: A5–A1, Carta y Tabloide (a 72/150/300 ppp), slides 16:9 y 4:3, QHD, 4K, frames de Figma (desktop, laptop, tablet, mobile), tablero FigJam/Miro, Dribbble, Behance, Instagram, Story, Pin, LinkedIn y X. También tamaño personalizado en px, mm, cm o pulgadas.
-- **7 maquetas**: Auto, Cuadrícula, Masonry, Filas justificadas, Mosaico con destacado, Bento y Moodboard libre. Puedes ajustar columnas, separación, márgenes, esquinas, marco polaroid, sombra, recorte o encaje, fondo, título, pies de foto, numeración, créditos y la tira de paleta.
+- **8 maquetas**: Auto, Cuadrícula, Masonry, Filas justificadas, Mosaico con destacado, Bento, Moodboard y **A mano**.
+- **Edición a mano con el ratón** (modo «A mano»; se activa al arrastrar cualquier imagen o al elegir esa maqueta):
+  - arrastrar para mover, con imán a bordes y centros (<kbd>Alt</kbd> lo desactiva); la imagen arrastrada pasa al frente;
+  - esquinas para escalar y círculo superior para girar (<kbd>Mayús</kbd>: pasos de 15°);
+  - **recortar** con doble clic: arrastras la imagen dentro del marco, la rueda acerca o aleja y los tiradores recortan cada lado;
+  - **quitar fondo** liso (muebles, productos, objetos sobre fondo uniforme) con tolerancia ajustable, ajustando el marco a la silueta, con sombra que sigue la forma;
+  - voltear, traer al frente (<kbd>]</kbd>), enviar atrás (<kbd>[</kbd>), restablecer y quitar (<kbd>Supr</kbd>), también desde el clic derecho;
+  - mover con las flechas (<kbd>Mayús</kbd>: 10 px), arrastrar miniaturas de la Biblioteca al lienzo y «Recolocar todo» partiendo de cualquier maqueta;
+  - deshacer y rehacer (<kbd>Ctrl/Cmd+Z</kbd>, <kbd>Ctrl/Cmd+Mayús+Z</kbd>). La composición se guarda en el proyecto `.collage`. Puedes ajustar columnas, separación, márgenes, esquinas, marco polaroid, sombra, recorte o encaje, fondo, título, pies de foto, numeración, créditos y la tira de paleta.
 - **Análisis automático** de cada imagen: paleta (k-means en espacio Lab), luminosidad, saturación, contraste, temperatura, espacio en blanco, densidad visual y hash perceptual.
 - **Recomendaciones aplicables con un clic**:
   - maqueta y orientación según las proporciones de las imágenes;
@@ -68,10 +76,13 @@ Usa el contenido de Pinterest para research interno y respeta los derechos de au
 src/main/main.cjs        Proceso principal: ventana, menú, IPC, descargas con caché, protocolo app://
 src/main/preload.cjs     API segura expuesta al renderer (contextIsolation + sandbox)
 src/main/pinterest.cjs   Lectura de tableros (web pública, RSS, API v5)
-src/renderer/app.js      Interfaz y estado
+src/renderer/app.js      Interfaz, estado e historial
+src/renderer/editor.js   Edición con el ratón sobre el lienzo
 src/renderer/lib/        Lógica pura y testeable:
   formats.js             formatos, unidades y DPI
   layouts.js             algoritmos de maquetación
+  freeform.js            geometría del modo «A mano» (escalar girado, recorte, imán)
+  cutout.js              quitar fondo liso
   color.js               color (Lab, WCAG, k-means, dHash, armonías)
   keywords.js            palabras clave y taxonomía de patrones UX/UI
   recommend.js           motor de recomendaciones
