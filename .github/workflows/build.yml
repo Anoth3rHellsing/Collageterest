@@ -78,4 +78,21 @@ jobs:
       - name: Crear release en GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" artifacts/* --repo "${GITHUB_REPOSITORY}" --title "Collageterest ${GITHUB_REF_NAME}" --generate-notes
+        run: |
+          ls -la artifacts
+          cat > notes.md <<'NOTES'
+          ## Descargas
+
+          | Sistema | Archivo |
+          |---|---|
+          | **Windows 10/11** (x64) | `Collageterest-Setup-*.exe` — instalador |
+          | **macOS** (Intel y Apple Silicon) | `Collageterest-*-mac.dmg` — arrastra la app a Aplicaciones |
+
+          ### Primera apertura
+          - **macOS:** la app no está notarizada por Apple. Ábrela con clic derecho → *Abrir*. Si dice que está dañada, ejecuta en Terminal: `xattr -cr /Applications/Collageterest.app`
+          - **Windows:** si SmartScreen avisa, pulsa *Más información → Ejecutar de todas formas*.
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release create "${GITHUB_REF_NAME}" artifacts/*Setup*.exe artifacts/*-mac.dmg \
+            --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "Collageterest ${GITHUB_REF_NAME}" --notes-file notes.md
