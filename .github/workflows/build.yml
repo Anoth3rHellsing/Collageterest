@@ -29,85 +29,36 @@ jobs:
       - name: Smoke test de la app Electron
         run: xvfb-run -a npx electron . --smoke-test --no-sandbox
 
-  package:
-    name: Empaquetar (${{ matrix.name }})
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            target: --win
-          - name: macOS
-            os: macos-15-intel
-            target: --mac
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Smoke test de la app Electron
-        run: npx electron . --smoke-test
-      - name: Construir instaladores
-        run: npx electron-builder ${{ matrix.target }} --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: false
-      - name: Smoke test de la app empaquetada
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then APP=dist/win-unpacked/Collageterest.exe
-          else APP=dist/mac-universal/Collageterest.app/Contents/MacOS/Collageterest; fi
-          "$APP" --smoke-test
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Collageterest-${{ matrix.name }}
-          path: |
-            dist/*.exe
-            dist/*.dmg
-            dist/*.zip
-          if-no-files-found: error
-
-  release:
-    name: Publicar release
+  draft:
+    name: Preparar release
     # Publica en push a un tag v*, en push a la rama principal o al lanzarlo a mano.
-    # La versión sale de package.json; si esa release ya existe, no hace nada.
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
-    needs: package
+    # La versión sale de package.json; si esa release ya está publicada, solo se compila y se prueba.
+    needs: test
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
-      - name: Comprobar si la versión ya está publicada
+      - name: Crear el borrador de la release si hace falta
         id: version
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WANTED: >-
+            ${{ startsWith(github.ref, 'refs/tags/v') ||
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) }}
         run: |
           TAG="v$(node -p "require('./package.json').version")"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "La release $TAG ya existe; no se publica de nuevo."
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$WANTED" != true ] || [ "$DRAFT" = false ]; then
+            echo "No se publica (solicitado: $WANTED, borrador: $DRAFT)."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-      - uses: actions/download-artifact@v4
-        if: steps.version.outputs.exists == 'false'
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Crear release en GitHub
-        if: steps.version.outputs.exists == 'false'
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ls -la artifacts
           cat > notes.md <<'NOTES'
           ## Descargas
 
@@ -120,7 +71,67 @@ jobs:
           - **macOS:** la app no está notarizada por Apple. Ábrela con clic derecho → *Abrir*. Si dice que está dañada, ejecuta en Terminal: `xattr -cr /Applications/Collageterest.app`
           - **Windows:** si SmartScreen avisa, pulsa *Más información → Ejecutar de todas formas*.
           NOTES
-          sed -i 's/^          //' notes.md
-          gh release create "$TAG" artifacts/*Setup*.exe artifacts/*-mac.dmg \
-            --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
-            --title "Collageterest $TAG" --notes-file notes.md
+          if [ "$DRAFT" = none ]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Collageterest $TAG" --notes-file notes.md
+          else
+            gh release edit "$TAG" --target "$GITHUB_SHA" --notes-file notes.md
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Empaquetar (${{ matrix.name }})
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: --win nsis
+            app: dist/win-unpacked/Collageterest.exe
+            file: dist/Collageterest-Setup-*.exe
+          - name: macOS
+            os: macos-15-intel
+            target: --mac dmg
+            app: dist/mac-universal/Collageterest.app/Contents/MacOS/Collageterest
+            file: dist/Collageterest-*-mac.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Smoke test de la app Electron
+        run: npx electron . --smoke-test
+      - name: Construir el instalador
+        run: npx electron-builder ${{ matrix.target }} ${{ matrix.name == 'macOS' && '--universal' || '--x64' }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+      - name: Smoke test de la app empaquetada
+        shell: bash
+        run: '"${{ matrix.app }}" --smoke-test'
+      - name: Subir el instalador al borrador de la release
+        if: needs.draft.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "${{ needs.draft.outputs.tag }}" ${{ matrix.file }} --clobber
+
+  release:
+    name: Publicar release
+    needs: [draft, package]
+    if: needs.draft.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar el borrador con los dos instaladores
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: |
+          N=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith(".exe") or endswith(".dmg"))] | length')
+          [ "$N" = 2 ] || { echo "Faltan instaladores ($N de 2)"; exit 1; }
+          gh release edit "$TAG" --draft=false --latest

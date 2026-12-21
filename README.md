@@ -32,10 +32,9 @@ App de escritorio (Windows y macOS) para convertir tableros de Pinterest en coll
 Cada push a GitHub lanza el workflow **Build** (`.github/workflows/build.yml`), que:
 
 1. ejecuta los tests y un smoke test de la app Electron;
-2. genera en Windows `Collageterest-Setup-<versión>.exe` (instalador) y `Collageterest-Portable-<versión>.exe` (sin instalación);
-3. genera en macOS `Collageterest-<versión>-mac.dmg` y un `.zip`, ambos universales (Intel y Apple Silicon).
+2. genera en Windows `Collageterest-Setup-<versión>.exe` (instalador) y en macOS `Collageterest-<versión>-mac.dmg` (universal: Intel y Apple Silicon), y prueba cada app ya empaquetada.
 
-**Releases:** en cada push a la rama principal, si todavía no existe la release `v<versión de package.json>`, el workflow la crea con dos ejecutables: `Collageterest-Setup-<versión>.exe` (Windows) y `Collageterest-<versión>-mac.dmg` (macOS). Para publicar una versión nueva, sube el número de `version` en `package.json`. También se puede lanzar a mano desde *Actions → Build → Run workflow* o empujando un tag `v*`. El resto de ficheros (el `.exe` portable y el `.zip` de macOS) están en los *Artifacts* de cada run.
+**Releases:** en cada push a la rama principal, si todavía no está publicada la release `v<versión de package.json>`, el workflow sube los dos instaladores a un borrador y lo publica cuando están ambos. Para publicar una versión nueva, sube el número de `version` en `package.json`. También se puede lanzar a mano desde *Actions → Build → Run workflow* o empujando un tag `v*`.
 
 > **macOS:** la app no está firmada con un certificado de Apple Developer ni notarizada. La primera vez ábrela con clic derecho → *Abrir*. Si macOS dice que está dañada, ejecuta `xattr -cr /Applications/Collageterest.app`.
 >
