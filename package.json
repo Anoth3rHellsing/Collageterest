@@ -1,7 +1,7 @@
 {
   "name": "collageterest",
   "productName": "Collageterest",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Crea collages a partir de tableros de Pinterest para research de UX/UI, con análisis y recomendaciones automáticas.",
   "author": "Collageterest",
   "license": "MIT",
@@ -19,7 +19,8 @@
   },
   "devDependencies": {
     "electron": "^45.5.0",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "onnxruntime-web": "1.31.1"
   },
   "build": {
     "appId": "app.collageterest.desktop",
@@ -32,6 +33,21 @@
     "files": [
       "src/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "models",
+        "to": "models"
+      },
+      {
+        "from": "node_modules/onnxruntime-web/dist",
+        "to": "ort",
+        "filter": [
+          "ort.wasm.min.mjs",
+          "ort-wasm-simd-threaded.mjs",
+          "ort-wasm-simd-threaded.wasm"
+        ]
+      }
     ],
     "fileAssociations": [
       {

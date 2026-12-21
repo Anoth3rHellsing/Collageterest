@@ -5,7 +5,9 @@ import { planCollage, drawCollage, hitTest, DEFAULT_SETTINGS } from './lib/rende
 import { decodeImage, analyzeBitmap, nextFrame } from './lib/analysis.js';
 import { buildPdf, buildTokens, buildMarkdownReport, buildHtmlReport } from './lib/exporters.js';
 import { seedFromCells, defaultEntry, entryFromRect, frameRect, cropOf } from './lib/freeform.js';
-import { removeBackground } from './lib/cutout.js';
+import { removeBackground, applyMask } from './lib/cutout.js';
+import { segment } from './lib/segment.js';
+import { parseRanges, formatRanges, inRanges, spanOf, clampRanges, stepRanges, missingIn } from './lib/ranges.js';
 import { createEditor } from './editor.js';
 
 const api = window.api;
@@ -28,6 +30,7 @@ const state = {
   busy: false,
   free: null, // posiciones del modo «A mano»: { [itemId]: entrada libre }
   cropping: null, // id de la imagen que se está recortando
+  range: null, // tramo de pines en uso: { sourceId, ranges, size }
 };
 let editor = null;
 
@@ -79,6 +82,7 @@ function markDirty() {
 function updateProjectName() {
   const base = state.projectPath ? state.projectPath.split(/[\\/]/).pop() : state.settings.title || 'Proyecto sin título';
   $('#projectName').textContent = `${base}${state.dirty ? ' •' : ''}`;
+  api?.setUnsaved?.(state.dirty && state.items.length > 0);
 }
 const errMsg = (err) => String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
@@ -127,6 +131,7 @@ function renderPreview() {
     updateItemTools();
     return;
   }
+  if (items.some((it) => !it.bitmap || (it.edit?.cutout && !it.cutBitmap && !cutting.has(it.id)))) ensureBitmaps();
   if (state.settings.layout === 'free') ensureFreeEntries(items, size);
   const plan = planCollage(items, state.settings, size, currentPalette(), state.free);
   state.plan = plan;
@@ -166,7 +171,8 @@ function enterFree(fromLayout) {
   if (fromLayout || !plan || plan.layoutId === 'free') {
     plan = planCollage(selectedItems(), { ...state.settings, layout: fromLayout || 'auto' }, size, currentPalette());
   }
-  state.free = seedFromCells(plan.cells, size.width, size.height);
+  // se conservan las posiciones de las imágenes que no están ahora en el lienzo (otros tramos)
+  state.free = { ...state.free, ...seedFromCells(plan.cells, size.width, size.height) };
   state.settings.layout = 'free';
   persistSettings();
   markDirty();
@@ -177,10 +183,12 @@ function enterFree(fromLayout) {
 }
 
 function ensureFreeEntries(items, size) {
-  if (!state.free) {
+  // primera vez con estas imágenes (p. ej. un tramo nuevo): se parte de una composición automática
+  if (items.length && !items.some((it) => state.free?.[it.id])) {
     const plan = planCollage(items, { ...state.settings, layout: 'auto' }, size, currentPalette());
-    state.free = seedFromCells(plan.cells, size.width, size.height);
+    state.free = { ...state.free, ...seedFromCells(plan.cells, size.width, size.height) };
   }
+  state.free = state.free || {};
   let maxZ = Object.values(state.free).reduce((m, e) => Math.max(m, e.z || 0), 0);
   items.forEach((it, i) => {
     if (!state.free[it.id]) state.free[it.id] = defaultEntry(it, size.width, size.height, i, ++maxZ);
@@ -198,32 +206,52 @@ function selectItem(id) {
 }
 
 // --- quitar fondo ---
+// edit.cutMode: 'ai' (segmentación) o 'flat' (fondo liso; también los proyectos de versiones anteriores)
+const cutting = new Set(); // imágenes que la IA está procesando
+const cutMode = (item) => item.edit?.cutMode || 'flat';
+const cutLevel = (item) => (cutMode(item) === 'ai' ? item.edit?.cutKeep ?? 50 : item.edit?.cutTol ?? 38);
+const cutKey = (item) => `${cutMode(item)}:${cutLevel(item)}`;
+
+/** Máscara de la IA: de memoria, del proyecto guardado o calculada ahora. */
+async function ensureAiMask(item) {
+  if (item.aiMask) return item.aiMask;
+  if (item.maskUrl) {
+    try {
+      item.aiMask = await decodeMask(item.maskUrl);
+      return item.aiMask;
+    } catch {
+      item.maskUrl = null;
+    }
+  }
+  const mask = await segment(item.bitmap);
+  if (mask.peak < 0.3) throw new Error('La IA no distingue un objeto principal en esta imagen.');
+  item.aiMask = mask;
+  return mask;
+}
+
 async function ensureCutBitmap(item) {
-  const tol = item.edit?.cutTol ?? 38;
-  if (item.cutBitmap && item.cutTolUsed === tol) return item.cutInfo;
+  if (!item.bitmap) return item.cutInfo;
+  const key = cutKey(item);
+  if (item.cutBitmap && item.cutUsed === key) return item.cutInfo;
+  const ai = cutMode(item) === 'ai' ? await ensureAiMask(item) : null;
+  if (!item.bitmap) return item.cutInfo;
   const c = new OffscreenCanvas(item.w, item.h);
   const g = c.getContext('2d', { willReadFrequently: true });
   g.drawImage(item.bitmap, 0, 0);
   const img = g.getImageData(0, 0, item.w, item.h);
-  const res = removeBackground(img.data, item.w, item.h, { tolerance: tol });
+  const res = ai
+    ? applyMask(img.data, item.w, item.h, ai.data, ai.w, ai.h, cutLevel(item))
+    : removeBackground(img.data, item.w, item.h, { tolerance: cutLevel(item) });
+  const bitmap = await createImageBitmap(new ImageData(res.data, item.w, item.h));
   item.cutBitmap?.close?.();
-  item.cutBitmap = await createImageBitmap(new ImageData(res.data, item.w, item.h));
-  item.cutTolUsed = tol;
+  item.cutBitmap = bitmap;
+  item.cutUsed = key;
   item.cutInfo = { removed: res.removed, bbox: res.bbox };
   return item.cutInfo;
 }
 
-/** Ajusta el recorte a la silueta tras quitar el fondo, manteniendo la escala en modo libre. */
-function trimToSilhouette(item, bbox) {
-  const m = 0.01;
-  const crop = {
-    x: Math.max(0, bbox.x / item.w - m),
-    y: Math.max(0, bbox.y / item.h - m),
-    w: 0,
-    h: 0,
-  };
-  crop.w = Math.min(1 - crop.x, bbox.w / item.w + 2 * m);
-  crop.h = Math.min(1 - crop.y, bbox.h / item.h + 2 * m);
+/** Cambia el recorte manteniendo la escala y la posición de la imagen en modo libre. */
+function setCrop(item, crop) {
   const old = cropOf(item);
   const entry = state.free?.[item.id];
   if (state.settings.layout === 'free' && entry) {
@@ -234,36 +262,135 @@ function trimToSilhouette(item, bbox) {
     const h = crop.h * item.h * k;
     state.free[item.id] = entryFromRect({ x: r.x + r.w / 2 - w / 2, y: r.y + r.h / 2 - h / 2, w, h, rotation: r.rotation }, size.width, size.height, entry.z);
   }
-  item.edit.crop = crop;
+  item.edit.crop = { x: crop.x, y: crop.y, w: crop.w, h: crop.h };
+}
+
+const sameCrop = (a, b) => !!a && !!b && ['x', 'y', 'w', 'h'].every((k) => Math.abs(a[k] - b[k]) < 1e-4);
+
+/** Ajusta el recorte a la silueta, dentro del recorte que ya tuviera la imagen. */
+function trimToSilhouette(item, bbox) {
+  const e = item.edit;
+  // si el usuario ha recortado a mano después de quitar el fondo, se respeta
+  if (e.autoCrop && !sameCrop(cropOf(item), e.autoCrop)) return;
+  if (!e.autoCrop) e.cropBefore = { ...cropOf(item) };
+  const base = e.cropBefore;
+  const m = 0.01;
+  const x0 = Math.max(base.x, bbox.x / item.w - m);
+  const y0 = Math.max(base.y, bbox.y / item.h - m);
+  const x1 = Math.min(base.x + base.w, (bbox.x + bbox.w) / item.w + m);
+  const y1 = Math.min(base.y + base.h, (bbox.y + bbox.h) / item.h + m);
+  const crop = x1 - x0 > 0.01 && y1 - y0 > 0.01 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : base;
+  setCrop(item, crop);
+  e.autoCrop = { ...item.edit.crop };
+}
+
+/** Recalcula la imagen sin fondo con los ajustes actuales. Devuelve false si no hay nada que quitar o falla. */
+async function applyCutout(item) {
+  const e = item.edit;
+  const ai = cutMode(item) === 'ai';
+  if (ai && !item.aiMask && !item.maskUrl) {
+    cutting.add(item.id);
+    status('La IA está separando el objeto del fondo…');
+    updateItemTools();
+  } else status('Quitando el fondo…');
+  await nextFrame();
+  try {
+    const info = await ensureCutBitmap(item);
+    // mientras trabajaba, la imagen pudo borrarse o su edición deshacerse
+    if (!info || !state.items.includes(item) || item.edit !== e) {
+      status('Listo.');
+      return false;
+    }
+    if (info.removed < 0.01) {
+      status('Listo.');
+      toast(ai ? 'La IA no ha encontrado un fondo que quitar en esta imagen.' : 'No hay un fondo liso alrededor de esta imagen. Prueba con el modo IA.', 'error', 5000);
+      return false;
+    }
+    e.cutout = true;
+    trimToSilhouette(item, info.bbox);
+    status(`Fondo quitado (${Math.round(info.removed * 100)} % de la imagen). Usa el control deslizante si sobra o falta.`);
+    return true;
+  } catch (err) {
+    status('No se pudo quitar el fondo.');
+    toast(errMsg(err), 'error', 6000);
+    return false;
+  } finally {
+    cutting.delete(item.id);
+    updateItemTools();
+  }
 }
 
 async function toggleCutout(id) {
   const item = state.items.find((it) => it.id === id);
-  if (!item?.bitmap) return;
+  if (!item?.bitmap || cutting.has(id)) return;
   item.edit = item.edit || {};
-  if (item.edit.cutout) {
-    item.edit.cutout = false;
+  const e = item.edit;
+  if (e.cutout) {
+    e.cutout = false;
+    if (e.autoCrop && sameCrop(cropOf(item), e.autoCrop)) setCrop(item, e.cropBefore);
+    delete e.autoCrop;
+    delete e.cropBefore;
+    status('Fondo restaurado.');
     commitEdit();
     return;
   }
-  status('Quitando el fondo…');
-  await nextFrame();
-  const info = await ensureCutBitmap(item);
-  if (info.removed < 0.01) {
-    status('Listo.');
-    return toast('No se encontró un fondo liso alrededor de esta imagen. Funciona mejor con objetos sobre fondo uniforme.', 'error', 5000);
-  }
-  item.edit.cutout = true;
-  trimToSilhouette(item, info.bbox);
-  status(`Fondo quitado (${Math.round(info.removed * 100)} % de la imagen). Ajusta la tolerancia si sobra o falta.`);
-  commitEdit();
+  e.cutMode = e.cutMode || 'ai';
+  if (await applyCutout(item)) commitEdit();
+}
+
+async function setCutMode(item, mode) {
+  if (!item?.edit?.cutout || cutting.has(item.id) || cutMode(item) === mode) return updateItemTools();
+  const previous = item.edit.cutMode;
+  item.edit.cutMode = mode;
+  if (await applyCutout(item)) return commitEdit();
+  if (item.edit) item.edit.cutMode = previous;
+  await ensureCutBitmaps();
+  updateItemTools();
 }
 
 async function ensureCutBitmaps() {
-  const pending = state.items.filter((it) => it.edit?.cutout && it.bitmap && (!it.cutBitmap || it.cutTolUsed !== (it.edit.cutTol ?? 38)));
-  for (const it of pending) await ensureCutBitmap(it);
+  const pending = state.items.filter((it) => it.selected && it.edit?.cutout && it.bitmap && !cutting.has(it.id) && (!it.cutBitmap || it.cutUsed !== cutKey(it)));
+  for (const it of pending) {
+    try {
+      await ensureCutBitmap(it);
+    } catch (err) {
+      it.edit.cutout = false;
+      toast(`No se pudo quitar el fondo de «${it.title || it.fileName || 'una imagen'}»: ${errMsg(err)}`, 'error', 6000);
+    }
+  }
   if (pending.length) scheduleRender({ analysis: false });
 }
+
+/** La máscara viaja en el proyecto como PNG en grises: al abrirlo no hay que volver a ejecutar la IA. */
+async function encodeMask({ data, w, h }) {
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let p = 0; p < w * h; p++) {
+    rgba[p * 4] = rgba[p * 4 + 1] = rgba[p * 4 + 2] = data[p];
+    rgba[p * 4 + 3] = 255;
+  }
+  const c = new OffscreenCanvas(w, h);
+  c.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
+  return blobToDataUrl(await c.convertToBlob({ type: 'image/png' }));
+}
+
+async function decodeMask(url) {
+  const bmp = await createImageBitmap(await (await fetch(url)).blob());
+  const c = new OffscreenCanvas(bmp.width, bmp.height);
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0);
+  const { data } = g.getImageData(0, 0, bmp.width, bmp.height);
+  const mask = new Uint8Array(bmp.width * bmp.height);
+  for (let p = 0; p < mask.length; p++) mask[p] = data[p * 4];
+  return { data: mask, w: bmp.width, h: bmp.height };
+}
+
+const blobToDataUrl = (blob) =>
+  new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(blob);
+  });
 
 // --- barra de herramientas de la imagen seleccionada ---
 function updateItemTools() {
@@ -275,9 +402,17 @@ function updateItemTools() {
   $('[data-tool="crop"]').classList.toggle('on', state.cropping === it.id);
   $('[data-tool="crop"]').textContent = state.cropping === it.id ? 'Terminar recorte' : 'Recortar';
   $('[data-tool="cutout"]').classList.toggle('on', !!it.edit?.cutout);
-  $('[data-tool="cutout"]').textContent = it.edit?.cutout ? 'Restaurar fondo' : 'Quitar fondo';
-  $('#tolWrap').hidden = !it.edit?.cutout;
-  $('#cutTol').value = it.edit?.cutTol ?? 38;
+  const busy = cutting.has(it.id);
+  $('[data-tool="cutout"]').disabled = busy;
+  $('[data-tool="cutout"]').textContent = busy ? 'Quitando fondo…' : it.edit?.cutout ? 'Restaurar fondo' : 'Quitar fondo';
+  $('#tolWrap').hidden = !it.edit?.cutout || busy;
+  const ai = cutMode(it) === 'ai';
+  $('#cutMode').value = cutMode(it);
+  $('#cutTolLabel').textContent = ai ? 'Conservar' : 'Tolerancia';
+  $('#cutTolLabel').title = ai ? 'Más alto conserva más zonas dudosas; más bajo recorta más ceñido' : 'Más alto quita más fondo';
+  $('#cutTol').min = 5;
+  $('#cutTol').max = ai ? 95 : 110;
+  $('#cutTol').value = cutLevel(it);
   $('[data-tool="flip"]').classList.toggle('on', !!it.edit?.flip);
 }
 
@@ -287,14 +422,16 @@ function setupItemTools() {
   $('#cutTol').addEventListener('input', (e) => {
     const it = state.items.find((x) => x.id === state.activeId);
     if (!it?.edit?.cutout) return;
-    it.edit.cutTol = Number(e.target.value);
+    it.edit[cutMode(it) === 'ai' ? 'cutKeep' : 'cutTol'] = Number(e.target.value);
     clearTimeout(tolTimer);
     tolTimer = setTimeout(async () => {
-      const info = await ensureCutBitmap(it);
+      const info = await ensureCutBitmap(it).catch(() => null);
+      if (!info || !it.edit?.cutout) return;
       trimToSilhouette(it, info.bbox);
       commitEdit();
     }, 150);
   });
+  $('#cutMode').addEventListener('change', (e) => setCutMode(state.items.find((x) => x.id === state.activeId), e.target.value));
   $('#undoBtn').onclick = undo;
   $('#redoBtn').onclick = redo;
 }
@@ -306,11 +443,14 @@ const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
 function snapshot() {
   const edits = {};
   const selected = {};
+  const out = {};
   for (const it of state.items) {
     edits[it.id] = clone(it.edit) || null;
     selected[it.id] = it.selected;
+    out[it.id] = it.out;
   }
-  return { layout: state.settings.layout, free: clone(state.free), edits, selected };
+  // JSON no admite Infinity (tramos abiertos): los tramos no se modifican, basta con la referencia
+  return { layout: state.settings.layout, free: clone(state.free), edits, selected, out, range: state.range };
 }
 
 function commitHistory() {
@@ -333,7 +473,9 @@ function applySnapshot(snap) {
   for (const it of state.items) {
     if (it.id in snap.edits) it.edit = clone(snap.edits[it.id]) || undefined;
     if (it.id in snap.selected) it.selected = snap.selected[it.id];
+    if (it.id in snap.out) it.out = snap.out[it.id];
   }
+  setRange(snap.range);
   state.cropping = null;
   persistSettings();
   markDirty();
@@ -400,6 +542,8 @@ function makeItem(data) {
     fileName: data.fileName || null,
     dominantColor: data.dominantColor || null,
     selected: data.selected !== false,
+    out: !!data.out, // descartada a mano: no vuelve al elegir su tramo
+    pos: data.pos ?? null, // posición en su tablero (desde 1)
     order: data.order ?? state.order++,
     status: 'loading',
     w: data.width || 0,
@@ -447,34 +591,110 @@ async function downloadInto(items) {
   progress(1, 1);
 }
 
-async function loadBoard(input, mode, { boardId, limit } = {}) {
+/** Libera las imágenes que no están en el collage (se recuperan solas) para poder recorrer tableros grandes. */
+function releaseBitmaps() {
+  if (state.items.length < 200) return;
+  for (const it of state.items) {
+    if (it.selected || !it.thumb || cutting.has(it.id)) continue;
+    it.bitmap?.close?.();
+    it.cutBitmap?.close?.();
+    it.bitmap = it.cutBitmap = null;
+  }
+}
+
+let restoring = null;
+/** Vuelve a decodificar las imágenes del collage que se habían liberado. */
+function ensureBitmaps() {
+  restoring ??= (async () => {
+    for (const it of selectedItems().filter((x) => !x.bitmap)) {
+      try {
+        const { bitmap } = await decodeImage(await (await fetch(it.thumb)).blob());
+        if (it.bitmap || !state.items.includes(it)) bitmap.close();
+        else it.bitmap = bitmap;
+      } catch (err) {
+        it.status = 'error';
+        it.error = errMsg(err);
+      }
+    }
+    await ensureCutBitmaps();
+    restoring = null;
+    scheduleRender({ analysis: false });
+  })();
+  return restoring;
+}
+
+const sourceKey = (input, boardId) =>
+  boardId ? `id:${boardId}` : String(input || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^([a-z]{2,3}\.)?pinterest\.[a-z.]+\//, '').replace(/[?#].*$/, '').replace(/^\/+|\/+$/g, '');
+
+/** Intercala los pines nuevos en el orden de su tablero, aunque los tramos se carguen salteados. */
+function insertInOrder(source, fresh) {
+  const list = [...state.items].sort((a, b) => a.order - b.order);
+  for (const it of fresh) {
+    const next = list.findIndex((x) => x.sourceId === source.id && x.pos > it.pos);
+    if (next >= 0) list.splice(next, 0, it);
+    else {
+      const last = list.findLastIndex((x) => x.sourceId === source.id);
+      list.splice(last < 0 ? list.length : last + 1, 0, it);
+    }
+  }
+  list.forEach((it, i) => (it.order = i));
+  state.order = list.length;
+  state.items = list;
+}
+
+/**
+ * Carga los pines de `ranges`. fresh: relee el tablero en vez de seguir donde se quedó.
+ * replace: el collage pasa a ser ese tramo aunque haya otros tableros cargados.
+ */
+async function loadBoard(input, mode, { boardId, ranges, fresh = false, replace = false, size } = {}) {
   if (state.busy) return toast('Espera a que termine la carga actual.');
   state.busy = true;
   $('#boardSubmit').disabled = true;
+  renderRangeBar();
   status('Conectando con Pinterest…');
   try {
-    const res = await api.fetchBoard({ input, mode, boardId, limit });
-    const sourceId = `s${Date.now().toString(36)}`;
-    const existing = new Set(state.items.map((it) => it.id));
-    const fresh = res.pins
-      .map((p) => makeItem({ ...p, id: `pin-${p.id}`, sourceId }))
-      .filter((it) => !existing.has(it.id));
-    const source = { id: sourceId, title: res.title, input: input || '', boardId: boardId || null, mode: res.mode, count: fresh.length, requestedMode: mode };
-    state.sources.push(source);
-    state.items.push(...fresh);
+    const { from, to } = spanOf(ranges);
+    const res = await api.fetchBoard({ input, mode, boardId, from, limit: Math.min(to, from + MAX_LOAD - 1), fresh });
+    const key = sourceKey(input, boardId);
+    let source = state.sources.find((s) => s.mode !== 'local' && sourceKey(s.input, s.boardId) === key);
+    const combining = state.items.some((it) => it.sourceId !== source?.id);
+    if (!source) {
+      source = { id: `s${Date.now().toString(36)}`, input: input || '', boardId: boardId || null };
+      state.sources.push(source);
+    }
+    Object.assign(source, { title: res.title, mode: res.mode, requestedMode: mode, total: res.pinCount || null, end: res.end || null });
+    const existing = new Map(state.items.map((it) => [it.id, it]));
+    const wanted = res.pins.filter((p) => inRanges(ranges, p.pos));
+    const added = [];
+    for (const p of wanted) {
+      const known = existing.get(`pin-${p.id}`);
+      if (!known) added.push(makeItem({ ...p, id: `pin-${p.id}`, sourceId: source.id }));
+      else if (known.sourceId === source.id) known.pos = p.pos;
+    }
+    insertInOrder(source, added);
+    source.count = state.items.filter((it) => it.sourceId === source.id).length;
+    // con un solo tablero el collage pasa a ser el tramo pedido; al combinar varios, se suma a lo que hay
+    const span = spanOf(ranges);
+    const reachable = clampRanges(ranges, source.end);
+    if ((replace || !combining) && reachable.length) selectRange(source, reachable, size || (span.to === Infinity ? null : span.to - span.from + 1));
+    else setRange(null);
     renderSources();
     renderLibrary();
-    if (res.warning) toast(res.warning, 'info', 6000);
-    status(`«${res.title}»: ${res.pins.length} pines (${fresh.length} nuevos). Descargando…`);
+    if (res.warning) toast(res.warning, 'info', 7000);
+    status(`«${res.title}»: ${wanted.length} pines (${added.length} nuevos). Descargando…`);
     if (!state.settings.title && state.sources.length === 1) {
       state.settings.title = res.title;
       $('#title').value = res.title;
     }
     markDirty();
-    await downloadInto(fresh);
-    const failed = fresh.filter((it) => it.status === 'error').length;
-    status(`«${res.title}» listo: ${fresh.length - failed} imágenes${failed ? ` (${failed} no se pudieron descargar)` : ''}.`);
+    scheduleRender();
     switchTab('left', 'library');
+    await downloadInto(added);
+    commitHistory();
+    const failed = added.filter((it) => it.status === 'error').length;
+    const spanText = wanted.length ? ` (${wanted[0].pos}–${wanted[wanted.length - 1].pos}${res.pinCount ? ` de ${res.pinCount}` : ''})` : '';
+    status(`«${res.title}» listo: ${wanted.length - failed} pines${spanText}${failed ? `; ${failed} no se pudieron descargar` : ''}.`);
+    if (to - from + 1 > MAX_LOAD && res.pins.length >= MAX_LOAD) toast(`Se cargan como mucho ${MAX_LOAD} pines de una vez. Pasa al tramo siguiente para continuar.`, 'info', 6000);
   } catch (err) {
     status('Error al cargar el tablero.');
     toast(errMsg(err), 'error', 7000);
@@ -482,6 +702,133 @@ async function loadBoard(input, mode, { boardId, limit } = {}) {
     state.busy = false;
     $('#boardSubmit').disabled = false;
     progress(1, 1);
+    renderRangeBar();
+  }
+}
+
+// ---------------------------------------------------------------- tramos de pines
+const MAX_LOAD = 1000;
+const rangeSource = () => state.sources.find((s) => s.id === (state.range?.sourceId || $('#rangeSource').value)) || state.sources[0];
+const itemsOf = (source) => state.items.filter((it) => it.sourceId === source.id);
+const inActiveRange = (it) => !state.range || (it.sourceId === state.range.sourceId && inRanges(state.range.ranges, it.pos));
+/** Último pin conocido del tablero (null si aún no se sabe). */
+const sourceEnd = (source) => (source.mode === 'local' ? itemsOf(source).length : source.end || source.total || null);
+
+function setRange(range) {
+  const had = !!state.range;
+  state.range = range && state.sources.some((s) => s.id === range.sourceId) ? range : null;
+  const filter = $('#libraryFilter');
+  const option = $('option[value="range"]', filter);
+  option.hidden = option.disabled = !state.range;
+  if (state.range) {
+    option.textContent = `Tramo ${formatRanges(state.range.ranges, '–')}`;
+    if (!had) filter.value = 'range';
+  } else if (filter.value === 'range') filter.value = 'all';
+  renderRangeBar();
+}
+
+/** El collage pasa a contener solo los pines del tramo (menos los descartados a mano). */
+function selectRange(source, ranges, size) {
+  if (state.cropping) editor?.finishCrop();
+  for (const it of state.items) it.selected = it.sourceId === source.id && !it.out && inRanges(ranges, it.pos);
+  state.activeId = null;
+  const span = spanOf(ranges);
+  setRange({ sourceId: source.id, ranges, size: size || (span.to === Infinity ? null : span.to - span.from + 1) });
+  $('#libraryFilter').value = 'range';
+  releaseBitmaps();
+}
+
+/** Usa un tramo; si faltan pines por cargar, los pide a Pinterest. */
+async function useRange(source, wanted, size) {
+  if (state.busy) return toast('Espera a que termine la carga actual.');
+  const ranges = clampRanges(wanted, source.mode === 'local' ? sourceEnd(source) : source.end);
+  if (!ranges.length) return toast(`«${source.title}» solo tiene ${sourceEnd(source)} pines.`, 'error');
+  const have = new Set(itemsOf(source).map((it) => it.pos));
+  if (source.mode !== 'local' && missingIn(ranges, have, source.end)) {
+    return loadBoard(source.input, source.requestedMode || source.mode, { boardId: source.boardId, ranges, replace: true, size });
+  }
+  selectRange(source, ranges, size);
+  commitEdit();
+  status(`Tramo ${formatRanges(ranges, '–')} de «${source.title}»: ${selectedItems().length} imágenes en el collage.`);
+}
+
+function clearRange() {
+  if (!state.range) return;
+  const { sourceId } = state.range;
+  setRange(null);
+  state.items.forEach((it) => (it.selected = it.sourceId === sourceId ? !it.out : it.selected));
+  commitEdit();
+}
+
+function stepRange(dir) {
+  const source = rangeSource();
+  if (!source || !state.range) return;
+  const next = stepRanges(state.range.ranges, dir, sourceEnd(source), state.range.size);
+  if (next?.length) useRange(source, next, state.range.size);
+}
+
+function renderRangeBar() {
+  const bar = $('#rangeBar');
+  bar.hidden = !state.sources.length;
+  if (bar.hidden) return;
+  const select = $('#rangeSource');
+  const current = rangeSource();
+  select.hidden = state.sources.length < 2;
+  select.replaceChildren(...state.sources.map((s) => new Option(s.title, s.id)));
+  select.value = current.id;
+  const input = $('#rangeInput');
+  if (document.activeElement !== input) input.value = state.range ? formatRanges(state.range.ranges) : '';
+  const end = sourceEnd(current);
+  const step = (dir) => !state.busy && state.range && stepRanges(state.range.ranges, dir, end, state.range.size)?.length;
+  for (const [id, dir] of [['#rangePrev', -1], ['#rangeNext', 1]]) {
+    const to = state.range && stepRanges(state.range.ranges, dir, end, state.range.size);
+    $(id).disabled = !step(dir);
+    $(id).title = to?.length ? `${dir > 0 ? 'Siguiente' : 'Anterior'}: pines ${formatRanges(to, '–')}` : 'No hay más pines';
+  }
+  $('#rangeClear').hidden = !state.range;
+  const loaded = itemsOf(current).length;
+  $('#rangeInfo').textContent = `${loaded} ${loaded === 1 ? 'pin cargado' : 'pines cargados'}${end && end > loaded ? ` de ${end}. Los que falten se cargan solos` : ''}.`;
+}
+
+function setupRangeBar() {
+  $('#rangeForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const source = state.sources.find((s) => s.id === $('#rangeSource').value) || state.sources[0];
+    if (!source) return;
+    try {
+      const ranges = parseRanges($('#rangeInput').value);
+      $('#rangeInput').blur();
+      useRange(source, ranges);
+    } catch (err) {
+      toast(errMsg(err), 'error');
+    }
+  });
+  $('#rangeSource').addEventListener('change', () => {
+    const id = $('#rangeSource').value;
+    if (!state.range || state.range.sourceId === id) return renderRangeBar();
+    const source = state.sources.find((s) => s.id === id);
+    useRange(source, state.range.ranges);
+  });
+  $('#rangePrev').onclick = () => stepRange(-1);
+  $('#rangeNext').onclick = () => stepRange(1);
+  $('#rangeClear').onclick = clearRange;
+}
+
+/** Pines que pide el formulario de carga. Devuelve null (y avisa) si el texto no vale. */
+function formRanges() {
+  try {
+    return parseRanges($('#boardRange').value.trim() || $('#boardRange').placeholder);
+  } catch (err) {
+    toast(errMsg(err), 'error');
+    return null;
+  }
+}
+
+/** Numera por orden los pines de proyectos guardados sin posición. */
+function ensurePositions() {
+  for (const s of state.sources) {
+    const list = itemsOf(s).sort((a, b) => a.order - b.order);
+    if (list.some((it) => it.pos == null)) list.forEach((it, i) => (it.pos = i + 1));
   }
 }
 
@@ -492,6 +839,7 @@ async function importFiles(files) {
   const items = imgs.map((f) =>
     makeItem({ id: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, title: f.name.replace(/\.[^.]+$/, ''), fileName: f.name, localPath: api?.pathForFile?.(f) || null, board: 'Imágenes locales', sourceId })
   );
+  numberLocal(items);
   state.items.push(...items);
   status(`Importando ${items.length} imágenes…`);
   for (let i = 0; i < items.length; i++) {
@@ -515,6 +863,7 @@ async function importPaths(paths) {
     if (!r.ok) continue;
     const name = r.path.split(/[\\/]/).pop();
     const it = makeItem({ id: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, title: name.replace(/\.[^.]+$/, ''), fileName: name, localPath: r.path, board: 'Imágenes locales', sourceId });
+    numberLocal([it]);
     state.items.push(it);
     items.push(it);
     await ingestBlob(it, new Blob([r.data]));
@@ -535,6 +884,12 @@ function ensureLocalSource() {
   }
   return s.id;
 }
+/** Las imágenes propias también se numeran, para poder trabajarlas por tramos. */
+function numberLocal(items) {
+  let last = state.items.reduce((m, it) => (it.sourceId === 'local' ? Math.max(m, it.pos || 0) : m), 0);
+  items.forEach((it) => (it.pos = ++last));
+  if (state.range) setRange(null);
+}
 function updateLocalSourceCount() {
   const s = state.sources.find((x) => x.mode === 'local');
   if (s) s.count = state.items.filter((it) => it.sourceId === s.id).length;
@@ -544,10 +899,16 @@ function removeSource(id) {
   const removed = state.items.filter((it) => it.sourceId === id);
   removed.forEach((it) => {
     it.bitmap?.close?.();
+    it.cutBitmap?.close?.();
     if (it.thumb) URL.revokeObjectURL(it.thumb);
   });
   state.items = state.items.filter((it) => it.sourceId !== id);
   state.sources = state.sources.filter((s) => s.id !== id);
+  if (state.range?.sourceId === id) {
+    // el tramo desaparece con su tablero: vuelven a verse los demás
+    state.items.forEach((it) => (it.selected = !it.out));
+  }
+  setRange(state.range);
   markDirty();
   renderSources();
   renderLibrary();
@@ -558,6 +919,7 @@ function removeSource(id) {
 function renderSources() {
   const list = $('#sourceList');
   $('#sourcesCard').hidden = state.sources.length === 0;
+  renderRangeBar();
   const MODE = { public: 'completo', rss: 'rss', api: 'api', local: 'local' };
   list.innerHTML = '';
   for (const s of state.sources) {
@@ -581,7 +943,7 @@ function renderLibrary() {
   $('#libraryCount').textContent = `${state.items.filter((it) => it.selected && it.status === 'ready').length}/${ready.length}`;
   const visible = [...ready]
     .sort((a, b) => a.order - b.order)
-    .filter((it) => (filter === 'selected' ? it.selected : filter === 'excluded' ? !it.selected : filter === 'flagged' ? flags.has(it.id) : true));
+    .filter((it) => (filter === 'selected' ? it.selected : filter === 'excluded' ? !it.selected : filter === 'flagged' ? flags.has(it.id) : filter === 'range' ? inActiveRange(it) : true));
   $('#libraryEmpty').hidden = visible.length > 0;
   $('#libraryEmpty').textContent = state.items.length ? 'No hay imágenes con este filtro.' : 'Aún no hay imágenes.';
   const frag = document.createDocumentFragment();
@@ -590,7 +952,7 @@ function renderLibrary() {
     el.className = `thumb${it.selected ? '' : ' excluded'}${state.activeId === it.id ? ' active' : ''}`;
     el.draggable = true;
     el.dataset.id = it.id;
-    el.title = [it.title, it.board, flags.get(it.id)].filter(Boolean).join('\n');
+    el.title = [it.title, [it.board, it.pos && `pin ${it.pos}`].filter(Boolean).join(' · '), flags.get(it.id)].filter(Boolean).join('\n');
     if (it.thumb) {
       const img = document.createElement('img');
       img.src = it.thumb;
@@ -622,6 +984,12 @@ function renderLibrary() {
       f.textContent = '!';
       el.appendChild(f);
     }
+    if (it.pos) {
+      const n = document.createElement('span');
+      n.className = 'pos';
+      n.textContent = it.pos;
+      el.appendChild(n);
+    }
     if (it.status === 'loading') el.style.opacity = 0.4;
     frag.appendChild(el);
   }
@@ -636,6 +1004,7 @@ function setupLibrary() {
     const it = state.items.find((x) => x.id === el.dataset.id);
     if (!it || it.status !== 'ready') return;
     it.selected = !it.selected;
+    it.out = !it.selected;
     state.activeId = it.id;
     if (!it.selected && state.cropping === it.id) state.cropping = null;
     commitEdit();
@@ -684,10 +1053,13 @@ function setupLibrary() {
   $$('[data-select]').forEach((b) =>
     b.addEventListener('click', () => {
       const mode = b.dataset.select;
-      state.items.forEach((it) => (it.selected = mode === 'all' ? true : mode === 'none' ? false : !it.selected));
-      markDirty();
-      renderLibrary();
-      scheduleRender();
+      // con un tramo activo, «Todas» e «Invertir» actúan solo sobre él
+      for (const it of state.items) {
+        if (!inActiveRange(it)) continue;
+        it.selected = mode === 'all' ? true : mode === 'none' ? false : !it.selected;
+        if (it.selected) it.out = false;
+      }
+      commitEdit();
     })
   );
   $('#libraryFilter').addEventListener('change', renderLibrary);
@@ -1062,7 +1434,7 @@ function applyAction(a) {
       break;
     case 'deselect': {
       const ids = new Set(a.ids);
-      state.items.forEach((it) => ids.has(it.id) && (it.selected = false));
+      state.items.forEach((it) => ids.has(it.id) && Object.assign(it, { selected: false, out: true }));
       commitEdit();
       toast(`${ids.size === 1 ? '1 imagen descartada' : `${ids.size} imágenes descartadas`}. Puedes recuperarlas en la Biblioteca.`);
       break;
@@ -1075,6 +1447,7 @@ function applyAction(a) {
 
 // ---------------------------------------------------------------- exportación
 async function renderFull(scale = 1) {
+  await ensureBitmaps();
   const size = currentSize();
   const s = Math.min(scale, Math.sqrt((16384 * 16384 * 0.5) / (size.width * size.height)), 16384 / Math.max(size.width, size.height));
   const W = Math.round(size.width * s);
@@ -1088,7 +1461,8 @@ async function renderFull(scale = 1) {
   return { canvas, size, W, H };
 }
 
-const baseName = () => (state.settings.title || 'collage').replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 80) || 'collage';
+const rangeSuffix = () => (state.range ? ` ${formatRanges(state.range.ranges)}` : '');
+const baseName = () => `${state.settings.title || 'collage'}${rangeSuffix()}`.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 80) || 'collage';
 
 async function exportImage(fmt, quality, scale) {
   if (!selectedItems().length) return toast('No hay imágenes en el collage.');
@@ -1144,11 +1518,7 @@ async function exportExtra(kind) {
     status('Generando informe…');
     const { canvas } = await renderFull(Math.min(1, 1800 / currentSize().width));
     const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
-    const dataUrl = await new Promise((res) => {
-      const fr = new FileReader();
-      fr.onload = () => res(fr.result);
-      fr.readAsDataURL(blob);
-    });
+    const dataUrl = await blobToDataUrl(blob);
     text = buildHtmlReport({ summary, recs, items, settings: state.settings, sizeLabel, collageDataUrl: dataUrl });
     ext = 'html';
     name = `${baseName()} - informe`;
@@ -1199,7 +1569,10 @@ function setupExportDialog() {
 }
 
 // ---------------------------------------------------------------- proyectos
-function serializeProject() {
+async function serializeProject() {
+  for (const it of state.items) {
+    if (it.aiMask && !it.maskUrl && it.edit?.cutout && cutMode(it) === 'ai') it.maskUrl = await encodeMask(it.aiMask);
+  }
   return JSON.stringify(
     {
       app: 'collageterest',
@@ -1210,27 +1583,36 @@ function serializeProject() {
       items: [...state.items]
         .filter((it) => it.status === 'ready')
         .sort((a, b) => a.order - b.order)
-        .map(({ id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, order, w, h, edit }) => ({
-          id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, order, width: w, height: h, edit: edit || null,
+        .map(({ id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, out, pos, order, w, h, edit, maskUrl }) => ({
+          id, title, description, pinUrl, link, imageUrl, fallbackUrl, board, sourceId, localPath, fileName, selected, out, pos, order, width: w, height: h, edit: edit || null,
+          mask: (edit?.cutout && edit.cutMode === 'ai' && maskUrl) || undefined,
         })),
       free: state.free,
+      // texto en vez de números: un tramo abierto («80-») no cabe en JSON
+      range: state.range && { sourceId: state.range.sourceId, text: formatRanges(state.range.ranges), size: state.range.size },
     },
     null,
     2
   );
 }
 
+/** Devuelve true si el proyecto quedó guardado. */
 async function saveProject() {
-  const saved = await api.saveFile({
-    defaultName: state.projectPath || `${baseName()}.collage`,
-    filters: [{ name: 'Proyecto Collageterest', extensions: ['collage'] }],
-    text: serializeProject(),
-  });
-  if (saved) {
+  try {
+    const saved = await api.saveFile({
+      defaultName: state.projectPath || `${(state.settings.title || 'collage').replace(/[\\/:*?"<>|]+/g, '').trim() || 'collage'}.collage`,
+      filters: [{ name: 'Proyecto Collageterest', extensions: ['collage'] }],
+      text: await serializeProject(),
+    });
+    if (!saved) return false;
     state.projectPath = saved;
     state.dirty = false;
     updateProjectName();
     toast('Proyecto guardado.');
+    return true;
+  } catch (err) {
+    toast(`No se pudo guardar: ${errMsg(err)}`, 'error', 7000);
+    return false;
   }
 }
 
@@ -1246,6 +1628,7 @@ function resetProject() {
   state.activeId = null;
   state.free = null;
   state.cropping = null;
+  setRange(null);
   state.order = 0;
   state.settings = { ...state.settings, title: '', subtitle: '', heroId: null };
   state.result = { summary: {}, recs: [] };
@@ -1273,10 +1656,18 @@ async function openProject(file) {
   state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
   state.sources = data.sources || [];
   state.projectPath = f.path;
-  const items = (data.items || []).map((d) => Object.assign(makeItem(d), { edit: d.edit || undefined }));
+  const items = (data.items || []).map((d) => Object.assign(makeItem(d), { edit: d.edit || undefined, maskUrl: d.mask || null }));
   state.free = data.free || null;
   state.order = items.reduce((m, it) => Math.max(m, it.order + 1), 0);
   state.items = items;
+  ensurePositions();
+  if (data.range) {
+    try {
+      setRange({ sourceId: data.range.sourceId, ranges: parseRanges(data.range.text), size: data.range.size || null });
+    } catch {
+      setRange(null);
+    }
+  }
   syncDesignPanel();
   renderSources();
   renderLibrary();
@@ -1332,7 +1723,7 @@ function setupPreviewInteractions() {
     const sw = (it.analysis?.palette || []).slice(0, 5).map((c) => `<i class="sw" style="background:${c.hex}"></i>`).join('');
     tip.innerHTML = `<b></b><div class="muted"></div><div style="margin-top:4px">${sw}</div>`;
     tip.querySelector('b').textContent = `#${cell.number} ${it.title || it.fileName || 'Sin título'}`;
-    tip.querySelector('.muted').textContent = `${it.board || ''} · ${it.w}×${it.h}px`;
+    tip.querySelector('.muted').textContent = [it.board, it.pos && `pin ${it.pos}`, `${it.w}×${it.h}px`].filter(Boolean).join(' · ');
     tip.hidden = false;
     tip.style.left = `${Math.min(e.clientX + 14, window.innerWidth - 310)}px`;
     tip.style.top = `${e.clientY + 14}px`;
@@ -1404,7 +1795,8 @@ function setupDragDrop() {
     if (/pinterest\.|pin\.it/i.test(text)) {
       $('#boardUrl').value = text.trim();
       switchTab('left', 'sources');
-      loadBoard(text.trim(), $('#boardMode').value, { limit: Number($('#boardLimit').value) });
+      const ranges = formRanges();
+      if (ranges) loadBoard(text.trim(), $('#boardMode').value, { ranges, fresh: true });
     }
   });
 }
@@ -1432,7 +1824,10 @@ async function setupApiPanel() {
         li.innerHTML = `<span class="name"></span><span class="meta"></span><button class="btn small">Cargar</button>`;
         $('.name', li).textContent = b.name;
         $('.meta', li).textContent = b.pinCount ?? '';
-        $('button', li).onclick = () => loadBoard(b.name, 'api', { boardId: b.id, limit: Number($('#boardLimit').value) });
+        $('button', li).onclick = () => {
+          const ranges = formRanges();
+          if (ranges) loadBoard(b.name, 'api', { boardId: b.id, ranges, fresh: true });
+        };
         ul.appendChild(li);
       }
     } catch (err) {
@@ -1457,6 +1852,7 @@ function setupActions(openExport) {
       if (f && (await confirmDiscard())) openProject(f);
     },
     save: saveProject,
+    'save-close': async () => api.saveCloseDone(await saveProject()),
     copy: copyCollage,
     export: openExport,
     import: async () => importPaths(await api.pickImages()),
@@ -1477,7 +1873,8 @@ function setupActions(openExport) {
     e.preventDefault();
     const v = $('#boardUrl').value.trim();
     if (!v) return toast('Pega la URL de un tablero.');
-    loadBoard(v, $('#boardMode').value, { limit: Number($('#boardLimit').value) || 150 });
+    const ranges = formRanges();
+    if (ranges) loadBoard(v, $('#boardMode').value, { ranges, fresh: true });
   });
   $('#clearCache').onclick = async () => {
     await api.clearCache();
@@ -1498,9 +1895,6 @@ function setupActions(openExport) {
       return redo();
     }
     if (!mod && editor?.onKey(e)) e.preventDefault();
-  });
-  window.addEventListener('beforeunload', (e) => {
-    if (state.dirty && state.items.length) e.returnValue = false;
   });
 }
 
@@ -1529,6 +1923,7 @@ async function init() {
     status,
   });
   setupItemTools();
+  setupRangeBar();
   resetHistory();
   setupDragDrop();
   const openExport = setupExportDialog();
@@ -1591,6 +1986,25 @@ window.__smokeCheck = async () => {
       drawCollage(cv.getContext('2d'), plan, settings);
       if (plan.cells.length !== items.length || !plan.cells.every((c) => c.free)) throw new Error('modo libre');
       out.steps.push(`free+cutout:${Math.round(info.removed * 100)}`);
+    }
+    // quitar fondo con IA: un objeto sobre un degradado (el método de fondo liso no podría)
+    {
+      const c = new OffscreenCanvas(320, 320);
+      const x = c.getContext('2d');
+      const g = x.createLinearGradient(0, 0, 320, 320);
+      g.addColorStop(0, '#bcd6e6');
+      g.addColorStop(1, '#3c5a46');
+      x.fillStyle = g;
+      x.fillRect(0, 0, 320, 320);
+      x.fillStyle = '#c0392b';
+      x.beginPath();
+      x.arc(160, 160, 80, 0, 7);
+      x.fill();
+      const t = performance.now();
+      const m = await segment(await createImageBitmap(c));
+      const at = (px, py) => m.data[Math.round(py * m.h) * m.w + Math.round(px * m.w)];
+      if (!(at(0.5, 0.5) > 200 && at(0.05, 0.05) < 50 && at(0.95, 0.95) < 50)) throw new Error(`IA: ${at(0.5, 0.5)}/${at(0.05, 0.05)}`);
+      out.steps.push(`ia:${Math.round(performance.now() - t)}ms${window.crossOriginIsolated ? ' multihilo' : ''}`);
     }
     const cv = new OffscreenCanvas(400, 300);
     cv.getContext('2d').fillRect(0, 0, 10, 10);

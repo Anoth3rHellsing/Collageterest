@@ -5,13 +5,14 @@ App de escritorio (Windows y macOS) para convertir tableros de Pinterest en coll
 ## Qué hace
 
 - **Carga tableros de Pinterest** pegando la URL (también secciones y enlaces `pin.it`). Puedes combinar varios tableros e importar tus propias capturas arrastrándolas a la ventana.
+- **Trabaja por tramos de pines**: escribe `50-120` y se carga solo del pin 50 al 120, en el orden del tablero. Con ‹ › pasas al tramo anterior o siguiente del mismo tamaño, y los pines que falten se cargan solos. Cada tramo recuerda sus descartes y su colocación a mano, y el nombre del archivo exportado incluye el tramo. También valen `1-20, 45` y `80-` (hasta el final).
 - **Formatos de salida**: A5–A1, Carta y Tabloide (a 72/150/300 ppp), slides 16:9 y 4:3, QHD, 4K, frames de Figma (desktop, laptop, tablet, mobile), tablero FigJam/Miro, Dribbble, Behance, Instagram, Story, Pin, LinkedIn y X. También tamaño personalizado en px, mm, cm o pulgadas.
 - **8 maquetas**: Auto, Cuadrícula, Masonry, Filas justificadas, Mosaico con destacado, Bento, Moodboard y **A mano**.
 - **Edición a mano con el ratón** (modo «A mano»; se activa al arrastrar cualquier imagen o al elegir esa maqueta):
   - arrastrar para mover, con imán a bordes y centros (<kbd>Alt</kbd> lo desactiva); la imagen arrastrada pasa al frente;
   - esquinas para escalar y círculo superior para girar (<kbd>Mayús</kbd>: pasos de 15°);
   - **recortar** con doble clic: arrastras la imagen dentro del marco, la rueda acerca o aleja y los tiradores recortan cada lado;
-  - **quitar fondo** liso (muebles, productos, objetos sobre fondo uniforme) con tolerancia ajustable, ajustando el marco a la silueta, con sombra que sigue la forma;
+  - **quitar fondo con IA** en cualquier foto (personas, muebles, vehículos, productos…). Se ejecuta en tu equipo, sin conexión y sin enviar imágenes a ningún sitio. Con «Conservar» ajustas lo ceñido que queda el recorte. Para gráficos sobre fondo uniforme también está el método «Fondo liso», con tolerancia. El marco se ajusta a la silueta y la sombra sigue la forma;
   - voltear, traer al frente (<kbd>]</kbd>), enviar atrás (<kbd>[</kbd>), restablecer y quitar (<kbd>Supr</kbd>), también desde el clic derecho;
   - mover con las flechas (<kbd>Mayús</kbd>: 10 px), arrastrar miniaturas de la Biblioteca al lienzo y «Recolocar todo» partiendo de cualquier maqueta;
   - deshacer y rehacer (<kbd>Ctrl/Cmd+Z</kbd>, <kbd>Ctrl/Cmd+Mayús+Z</kbd>). La composición se guarda en el proyecto `.collage`. Puedes ajustar columnas, separación, márgenes, esquinas, marco polaroid, sombra, recorte o encaje, fondo, título, pies de foto, numeración, créditos y la tira de paleta.
@@ -82,11 +83,14 @@ src/renderer/lib/        Lógica pura y testeable:
   formats.js             formatos, unidades y DPI
   layouts.js             algoritmos de maquetación
   freeform.js            geometría del modo «A mano» (escalar girado, recorte, imán)
-  cutout.js              quitar fondo liso
+  cutout.js              quitar fondo: aplicar la máscara de la IA y método de fondo liso
+  segment.js             IA para separar objeto y fondo (segment-worker.js la ejecuta aparte)
+  ranges.js              tramos de pines («50-120»)
   color.js               color (Lab, WCAG, k-means, dHash, armonías)
   keywords.js            palabras clave y taxonomía de patrones UX/UI
   recommend.js           motor de recomendaciones
   render.js              dibujo del collage en canvas
   exporters.js           PDF, informes y design tokens
+models/                  modelo de IA (IS-Net, Apache-2.0) y su procedencia
 test/                    tests con node:test
 ```

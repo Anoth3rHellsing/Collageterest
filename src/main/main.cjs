@@ -7,7 +7,11 @@ const pinterest = require('./pinterest.cjs');
 
 const isDev = process.argv.includes('--dev');
 const isSmoke = process.argv.includes('--smoke-test');
+const ROOT_DIR = path.join(__dirname, '..', '..');
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
+// Motor y modelo de IA para quitar fondos: en la app empaquetada van fuera del asar (extraResources).
+const ORT_DIR = app.isPackaged ? path.join(process.resourcesPath, 'ort') : path.join(ROOT_DIR, 'node_modules', 'onnxruntime-web', 'dist');
+const MODELS_DIR = app.isPackaged ? path.join(process.resourcesPath, 'models') : path.join(ROOT_DIR, 'models');
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
@@ -16,6 +20,8 @@ protocol.registerSchemesAsPrivileged([
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.wasm': 'application/wasm',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
@@ -25,6 +31,10 @@ const MIME = {
 
 let mainWindow;
 let pendingOpenFile = null;
+const feedCache = new Map(); // páginas de tableros ya leídas, para pasar de un tramo de pines al siguiente
+let unsaved = false; // lo informa el renderer
+let quitting = false; // el cierre viene de «Salir», no solo de cerrar la ventana
+let closing = null; // cierre en curso a la espera de respuesta o de guardar: { quit }
 
 // ---------- utilidades ----------
 const cacheDir = () => path.join(app.getPath('userData'), 'image-cache');
@@ -87,7 +97,57 @@ async function downloadImage(url, fallbackUrl) {
 }
 
 // ---------- ventana ----------
+/** Cierra la ventana sin volver a preguntar. */
+function closeWindow(win, quit) {
+  closing = null;
+  unsaved = false;
+  if (!win.isDestroyed()) win.destroy();
+  if (quit) app.quit();
+}
+
+/** Con cambios sin guardar pregunta antes de cerrar; el aviso lo da el proceso principal para que siempre haya salida. */
+async function onWindowClose(e, win) {
+  if (!unsaved || isSmoke) return;
+  e.preventDefault();
+  const quit = quitting;
+  quitting = false;
+  if (closing?.asking) return;
+  closing = { quit, asking: true };
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    title: 'Collageterest',
+    message: '¿Guardar los cambios antes de cerrar?',
+    detail: 'Si no los guardas, se perderán.',
+    buttons: ['Guardar', 'No guardar', 'Cancelar'],
+    defaultId: 0,
+    cancelId: 2,
+    noLink: true,
+  });
+  if (response === 1) return closeWindow(win, quit);
+  if (response === 0) {
+    closing = { quit, asking: false };
+    sendToRenderer('menu', 'save-close');
+  } else closing = null;
+}
+
+async function reloadWindow() {
+  if (!mainWindow) return;
+  if (unsaved) {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      message: '¿Recargar y perder los cambios sin guardar?',
+      buttons: ['Recargar', 'Cancelar'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (response !== 0) return;
+  }
+  mainWindow?.reload();
+}
+
 function createWindow() {
+  unsaved = false;
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
@@ -105,6 +165,14 @@ function createWindow() {
       spellcheck: false,
     },
   });
+
+  const win = mainWindow;
+  win.on('close', (e) => onWindowClose(e, win));
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+  // si la interfaz se cae ya no hay nada que guardar: que no impida cerrar
+  win.webContents.on('render-process-gone', () => (unsaved = false));
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
@@ -132,7 +200,7 @@ function runSmokeTest() {
     console.error(`SMOKE FAIL: ${msg}`);
     app.exit(1);
   };
-  setTimeout(() => fail('timeout'), 45000);
+  setTimeout(() => fail('timeout'), 90000);
   mainWindow.webContents.once('did-finish-load', async () => {
     try {
       for (let i = 0; i < 60; i++) {
@@ -189,7 +257,7 @@ function buildMenu() {
     {
       label: 'Ver',
       submenu: [
-        { role: 'reload', label: 'Recargar' },
+        { label: 'Recargar', accelerator: 'CmdOrCtrl+R', click: reloadWindow },
         { role: 'toggleDevTools', label: 'Herramientas de desarrollo' },
         { type: 'separator' },
         { role: 'resetZoom' },
@@ -206,13 +274,16 @@ function buildMenu() {
 
 // ---------- IPC ----------
 function registerIpc() {
-  ipcMain.handle('pinterest:fetchBoard', async (_e, { input, mode, boardId, limit }) => {
+  ipcMain.handle('pinterest:fetchBoard', async (_e, { input, mode, boardId, from, limit, fresh }) => {
     const { token } = await readSecure();
     return pinterest.fetchBoard(fetchImpl, input, {
       mode,
       token,
       boardId,
+      from,
       limit,
+      fresh,
+      cache: feedCache,
       onProgress: (p) => sendToRenderer('progress', { stage: 'pins', ...p }),
     });
   });
@@ -314,10 +385,33 @@ function registerIpc() {
     return true;
   });
 
+  ipcMain.on('app:setUnsaved', (_e, value) => (unsaved = !!value));
+  // tras «Guardar» en el aviso de cierre: ok = se guardó de verdad
+  ipcMain.on('app:saveCloseDone', (_e, ok) => {
+    const c = closing;
+    closing = null;
+    if (ok && c && mainWindow) closeWindow(mainWindow, c.quit);
+  });
+
   ipcMain.handle('app:info', () => ({ version: app.getVersion(), platform: process.platform }));
 }
 
+/** Traduce una ruta app:// a un archivo, sin salir de las carpetas permitidas. */
+function resolveAppFile(pathname) {
+  const mounts = [
+    ['/ort/', ORT_DIR],
+    ['/models/', MODELS_DIR],
+    ['/', RENDERER_DIR],
+  ];
+  const [prefix, dir] = mounts.find(([p]) => pathname.startsWith(p)) || [];
+  if (!dir) return null;
+  const file = path.join(dir, pathname.slice(prefix.length));
+  return file.startsWith(dir + path.sep) ? file : null;
+}
+
 // ---------- ciclo de vida ----------
+app.on('before-quit', () => (quitting = true));
+
 const projectArg = process.argv.find((a) => /\.collage$/i.test(a));
 if (projectArg) pendingOpenFile = projectArg;
 
@@ -346,13 +440,18 @@ if (!gotLock) {
   app.whenReady().then(() => {
     protocol.handle('app', async (request) => {
       const { pathname } = new URL(request.url);
-      const rel = path.normalize(decodeURIComponent(pathname)).replace(/^([/\\])+/, '');
-      const file = path.join(RENDERER_DIR, rel);
-      if (!file.startsWith(RENDERER_DIR)) return new Response('Forbidden', { status: 403 });
+      const file = resolveAppFile(decodeURIComponent(pathname));
+      if (!file) return new Response('Forbidden', { status: 403 });
       try {
         const body = await fs.readFile(file);
         return new Response(body, {
-          headers: { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' },
+          headers: {
+            'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+            // aislamiento de origen: permite usar varios hilos en el motor de IA
+            'Cross-Origin-Opener-Policy': 'same-origin',
+            'Cross-Origin-Embedder-Policy': 'require-corp',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+          },
         });
       } catch {
         return new Response('Not found', { status: 404 });

@@ -166,7 +166,16 @@ async function callWebResource(fetchImpl, resource, options, sourceUrl) {
   return json;
 }
 
-async function fetchBoardWeb(fetchImpl, ref, { limit = 500, onProgress } = {}) {
+const FEED_TTL = 30 * 60 * 1000;
+const MAX_PAGES = 400;
+
+/** Numera los pines por su posición en el tablero (desde 1) y devuelve solo los de from a limit. */
+function windowPins(pins, from = 1, limit = Infinity) {
+  return pins.map((p, i) => ({ ...p, pos: i + 1 })).slice(Math.max(0, from - 1), limit);
+}
+
+/** Localiza el tablero (y la sección) y prepara la lectura por páginas. */
+async function openFeed(fetchImpl, ref) {
   const sourceUrl = `/${ref.username}/${ref.board}/`;
   const boardJson = await callWebResource(
     fetchImpl,
@@ -177,10 +186,17 @@ async function fetchBoardWeb(fetchImpl, ref, { limit = 500, onProgress } = {}) {
   const board = boardJson.resource_response.data;
   if (!board || !board.id) throw new Error('Tablero no encontrado o privado.');
   const boardName = board.name || ref.board;
-
-  let resource = 'BoardFeed';
-  let options = { board_id: board.id, board_url: board.url || sourceUrl, page_size: 25, field_set_key: 'react_grid_pin' };
-  let title = boardName;
+  const feed = {
+    at: Date.now(),
+    title: boardName,
+    total: board.pin_count || null,
+    sourceUrl,
+    resource: 'BoardFeed',
+    options: { board_id: board.id, board_url: board.url || sourceUrl, page_size: 25, field_set_key: 'react_grid_pin' },
+    pins: [],
+    seen: new Set(),
+    done: false,
+  };
   if (ref.section) {
     const sec = await callWebResource(
       fetchImpl,
@@ -188,36 +204,62 @@ async function fetchBoardWeb(fetchImpl, ref, { limit = 500, onProgress } = {}) {
       { username: ref.username, board_slug: ref.board, section_slug: ref.section },
       `${sourceUrl}${ref.section}/`
     );
-    const sectionId = sec.resource_response.data && sec.resource_response.data.id;
-    if (!sectionId) throw new Error('Sección no encontrada.');
-    resource = 'BoardSectionPins';
-    options = { section_id: sectionId, page_size: 25 };
-    title = `${boardName} › ${sec.resource_response.data.title || ref.section}`;
+    const section = sec.resource_response.data;
+    if (!section || !section.id) throw new Error('Sección no encontrada.');
+    feed.resource = 'BoardSectionPins';
+    feed.options = { section_id: section.id, page_size: 25 };
+    feed.title = `${boardName} › ${section.title || ref.section}`;
+    feed.total = section.pin_count || null;
   }
-
-  const pins = [];
-  const seen = new Set();
-  for (let page = 0; page < 100 && pins.length < limit; page++) {
-    const json = await callWebResource(fetchImpl, resource, options, sourceUrl);
-    const data = json.resource_response.data || [];
-    for (const raw of data) {
-      const pin = normalizeWebPin(raw, title);
-      if (pin && !seen.has(pin.id)) {
-        seen.add(pin.id);
-        pins.push(pin);
-      }
-    }
-    if (onProgress) onProgress({ loaded: pins.length, total: board.pin_count || null });
-    const bookmark =
-      json.resource_response.bookmark ||
-      (json.resource && json.resource.options && json.resource.options.bookmarks && json.resource.options.bookmarks[0]);
-    if (!bookmark || bookmark === '-end-' || data.length === 0) break;
-    options = { ...options, bookmarks: [bookmark] };
-  }
-  return { title, pinCount: board.pin_count || pins.length, pins: pins.slice(0, limit) };
+  return feed;
 }
 
-async function fetchBoardRss(fetchImpl, ref) {
+/**
+ * Lee el tablero hasta el pin `limit` y devuelve los pines de `from` a `limit`.
+ * Pinterest solo permite avanzar página a página: con `cache` se continúa donde se quedó la lectura anterior.
+ */
+async function fetchBoardWeb(fetchImpl, ref, { from = 1, limit = 500, onProgress, cache, fresh } = {}) {
+  const key = [ref.username, ref.board, ref.section || ''].join('/').toLowerCase();
+  let feed = fresh ? null : cache?.get(key);
+  if (feed && Date.now() - feed.at > FEED_TTL) feed = null;
+  if (!feed) {
+    feed = await openFeed(fetchImpl, ref);
+    cache?.set(key, feed);
+  }
+  let warning;
+  try {
+    for (let page = 0; page < MAX_PAGES && !feed.done && feed.pins.length < limit; page++) {
+      const json = await callWebResource(fetchImpl, feed.resource, feed.options, feed.sourceUrl);
+      const data = json.resource_response.data || [];
+      for (const raw of data) {
+        const pin = normalizeWebPin(raw, feed.title);
+        if (pin && !feed.seen.has(pin.id)) {
+          feed.seen.add(pin.id);
+          feed.pins.push(pin);
+        }
+      }
+      if (onProgress) onProgress({ loaded: feed.pins.length, total: Number.isFinite(limit) ? Math.min(limit, feed.total || limit) : feed.total });
+      const bookmark =
+        json.resource_response.bookmark ||
+        (json.resource && json.resource.options && json.resource.options.bookmarks && json.resource.options.bookmarks[0]);
+      if (!bookmark || bookmark === '-end-' || data.length === 0) feed.done = true;
+      else feed.options = { ...feed.options, bookmarks: [bookmark] };
+    }
+  } catch (err) {
+    // si ya hay pines del tramo pedido se aprovechan; lo leído queda en caché para reintentar
+    if (feed.pins.length < from) throw err;
+    warning = `Pinterest cortó la lectura en el pin ${feed.pins.length} (${err.message}). Vuelve a pedir el tramo para continuar.`;
+  }
+  return {
+    title: feed.title,
+    pinCount: feed.total || feed.pins.length,
+    end: feed.done ? feed.pins.length : null,
+    pins: windowPins(feed.pins, from, limit),
+    warning,
+  };
+}
+
+async function fetchBoardRss(fetchImpl, ref, { from, limit } = {}) {
   if (ref.section) throw new Error('El RSS no admite secciones de tablero.');
   const url = `https://www.pinterest.com/${encodeURIComponent(ref.username)}/${encodeURIComponent(ref.board)}.rss`;
   const res = await fetchImpl(url, { headers: { 'User-Agent': WEB_HEADERS['User-Agent'] } });
@@ -225,7 +267,7 @@ async function fetchBoardRss(fetchImpl, ref) {
   const xml = await res.text();
   const parsed = parseRss(xml, ref.board);
   if (!parsed.pins.length) throw new Error('El RSS no contiene pines.');
-  return { title: parsed.title, pinCount: parsed.pins.length, pins: parsed.pins };
+  return { title: parsed.title, pinCount: parsed.pins.length, end: parsed.pins.length, pins: windowPins(parsed.pins, from, limit) };
 }
 
 const API_BASE = 'https://api.pinterest.com/v5';
@@ -264,9 +306,10 @@ async function listBoardsApi(fetchImpl, token) {
   }));
 }
 
-async function fetchBoardApi(fetchImpl, token, { boardId, ref, limit = 1000, onProgress }) {
+async function fetchBoardApi(fetchImpl, token, { boardId, ref, from, limit = 1000, onProgress }) {
   let id = boardId;
   let title = ref ? ref.board : 'Tablero';
+  let total = null;
   if (!id) {
     const boards = await listBoardsApi(fetchImpl, token);
     const slug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -274,15 +317,18 @@ async function fetchBoardApi(fetchImpl, token, { boardId, ref, limit = 1000, onP
     if (!hit) throw new Error('Ese tablero no está en tu cuenta. Con la API solo se accede a tus propios tableros.');
     id = hit.id;
     title = hit.name;
+    total = hit.pinCount;
   } else {
     const b = await apiGet(fetchImpl, token, `/boards/${id}`);
     title = b.name || title;
+    total = b.pin_count || null;
   }
   const raw = await apiPaginate(fetchImpl, token, `/boards/${id}/pins`, {}, limit, (n) =>
     onProgress && onProgress({ loaded: n, total: null })
   );
   const pins = raw.map((p) => normalizeApiPin(p, title)).filter(Boolean);
-  return { title, pinCount: pins.length, pins };
+  const end = raw.length < limit ? pins.length : null;
+  return { title, pinCount: total || pins.length, end, pins: windowPins(pins, from, limit) };
 }
 
 async function resolveShortLink(fetchImpl, shortLink) {
@@ -292,30 +338,43 @@ async function resolveShortLink(fetchImpl, shortLink) {
 
 /**
  * Punto de entrada: carga un tablero con la estrategia elegida.
- * mode: 'auto' | 'public' | 'rss' | 'api'
+ * mode: 'auto' | 'public' | 'rss' | 'api'. from/limit: primer y último pin (posición en el tablero, desde 1).
+ * Devuelve { title, pinCount, end (último pin legible, si se llegó al final), pins: [{ ..., pos }], mode }.
  */
-async function fetchBoard(fetchImpl, input, { mode = 'auto', token, boardId, limit, onProgress } = {}) {
+async function fetchBoard(fetchImpl, input, opts = {}) {
+  const res = await fetchBoardAny(fetchImpl, input, opts);
+  if (!res.pins.length) {
+    const n = res.end ?? res.pinCount;
+    throw new Error(
+      `No hay pines a partir del ${opts.from || 1}: ${res.mode === 'rss' ? `el RSS solo da los ${n} más recientes` : `el tablero llega hasta el ${n}`}.`
+    );
+  }
+  return res;
+}
+
+async function fetchBoardAny(fetchImpl, input, { mode = 'auto', token, boardId, from, limit, onProgress, cache, fresh } = {}) {
   if (mode === 'api' && boardId) {
     if (!token) throw new Error('Configura primero tu token de la API de Pinterest.');
-    return { ...(await fetchBoardApi(fetchImpl, token, { boardId, limit, onProgress })), mode: 'api' };
+    return { ...(await fetchBoardApi(fetchImpl, token, { boardId, from, limit, onProgress })), mode: 'api' };
   }
   let ref = parseBoardInput(input);
   if (ref.shortLink) ref = parseBoardInput(await resolveShortLink(fetchImpl, ref.shortLink));
 
   if (mode === 'api') {
     if (!token) throw new Error('Configura primero tu token de la API de Pinterest.');
-    return { ...(await fetchBoardApi(fetchImpl, token, { ref, limit, onProgress })), mode: 'api', ref };
+    return { ...(await fetchBoardApi(fetchImpl, token, { ref, from, limit, onProgress })), mode: 'api', ref };
   }
-  if (mode === 'rss') return { ...(await fetchBoardRss(fetchImpl, ref)), mode: 'rss', ref };
-  if (mode === 'public') return { ...(await fetchBoardWeb(fetchImpl, ref, { limit, onProgress })), mode: 'public', ref };
+  const web = async () => ({ ...(await fetchBoardWeb(fetchImpl, ref, { from, limit, onProgress, cache, fresh })), mode: 'public', ref });
+  const rss = async () => ({ ...(await fetchBoardRss(fetchImpl, ref, { from, limit })), mode: 'rss', ref });
+  if (mode === 'rss') return rss();
+  if (mode === 'public') return web();
 
   // auto: completo vía web pública → RSS como respaldo
   try {
-    return { ...(await fetchBoardWeb(fetchImpl, ref, { limit, onProgress })), mode: 'public', ref };
+    return await web();
   } catch (webErr) {
     try {
-      const r = await fetchBoardRss(fetchImpl, ref);
-      return { ...r, mode: 'rss', ref, warning: `Modo completo no disponible (${webErr.message}). Se usó el RSS: solo los pines más recientes.` };
+      return { ...(await rss()), warning: `Modo completo no disponible (${webErr.message}). Se usó el RSS: solo los pines más recientes.` };
     } catch (rssErr) {
       throw new Error(`No se pudo cargar el tablero. Web: ${webErr.message} · RSS: ${rssErr.message}`);
     }

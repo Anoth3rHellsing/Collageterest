@@ -92,3 +92,60 @@ test('fetchBoard (api) usa el token y pagina', async () => {
   assert.ok(seen.every((h) => h === 'Bearer pina_x'));
   await assert.rejects(fetchBoard(fakeFetch, '', { mode: 'api', boardId: '42' }), /token/);
 });
+
+/** Tablero simulado de `total` pines servido en páginas de 25. */
+function fakeBoard(total, { failAt } = {}) {
+  const calls = [];
+  const fetchImpl = async (url) => {
+    if (!url.includes('/resource/')) return { ok: true, status: 200, text: async () => RSS };
+    const data = JSON.parse(decodeURIComponent(new URL(url).searchParams.get('data')));
+    if (url.includes('/BoardResource/')) return json({ resource_response: { data: { id: 'B1', name: 'Grande', pin_count: total } } });
+    const start = Number(data.options.bookmarks?.[0] || 0);
+    calls.push(start);
+    if (failAt != null && start >= failAt && !fetchImpl.healed) return json({}, 429);
+    const pins = Array.from({ length: Math.min(25, total - start) }, (_, i) => ({ id: String(start + i + 1), type: 'pin', images: { '736x': { url: `https://i.pinimg.com/736x/${start + i + 1}.jpg` } } }));
+    return json({ resource_response: { data: pins, bookmark: start + 25 < total ? String(start + 25) : '-end-' } });
+  };
+  return { fetchImpl, calls };
+}
+
+test('fetchBoard carga un tramo (50-120) con la posición de cada pin', async () => {
+  const { fetchImpl, calls } = fakeBoard(300);
+  const r = await fetchBoard(fetchImpl, 'u/grande', { mode: 'public', from: 50, limit: 120 });
+  assert.equal(r.pins.length, 71);
+  assert.deepEqual([r.pins[0].id, r.pins[0].pos, r.pins.at(-1).id, r.pins.at(-1).pos], ['50', 50, '120', 120]);
+  assert.equal(r.pinCount, 300);
+  assert.equal(r.end, null);
+  assert.equal(calls.length, 5);
+});
+
+test('fetchBoard continúa la lectura en caché al pasar al tramo siguiente', async () => {
+  const { fetchImpl, calls } = fakeBoard(130);
+  const cache = new Map();
+  await fetchBoard(fetchImpl, 'u/grande', { mode: 'public', from: 1, limit: 50, cache });
+  assert.deepEqual(calls, [0, 25]);
+  const r = await fetchBoard(fetchImpl, 'u/grande', { mode: 'public', from: 51, limit: 150, cache });
+  assert.deepEqual(calls, [0, 25, 50, 75, 100, 125]);
+  assert.deepEqual([r.pins[0].pos, r.pins.at(-1).pos, r.end], [51, 130, 130]);
+  await assert.rejects(fetchBoard(fetchImpl, 'u/grande', { mode: 'public', from: 131, limit: 200, cache }), /llega hasta el 130/);
+  await fetchBoard(fetchImpl, 'u/grande', { mode: 'public', from: 1, limit: 25, cache, fresh: true });
+  assert.equal(calls.at(-1), 0, 'fresh vuelve a leer desde el principio');
+});
+
+test('si Pinterest corta a mitad se entregan los pines leídos y se puede continuar', async () => {
+  const { fetchImpl } = fakeBoard(200, { failAt: 75 });
+  const cache = new Map();
+  const r = await fetchBoard(fetchImpl, 'u/grande', { mode: 'auto', from: 50, limit: 120, cache });
+  assert.equal(r.mode, 'public');
+  assert.deepEqual([r.pins[0].pos, r.pins.at(-1).pos], [50, 75]);
+  assert.match(r.warning, /pin 75/);
+  fetchImpl.healed = true;
+  const again = await fetchBoard(fetchImpl, 'u/grande', { mode: 'auto', from: 50, limit: 120, cache });
+  assert.equal(again.pins.length, 71);
+  assert.equal(again.warning, undefined);
+});
+
+test('un tramo fuera del alcance del RSS se explica en vez de devolver otros pines', async () => {
+  const fetchImpl = async (url) => (url.includes('/resource/') ? json({}, 403) : { ok: true, status: 200, text: async () => RSS });
+  await assert.rejects(fetchBoard(fetchImpl, 'u/ui', { mode: 'auto', from: 50, limit: 120 }), /RSS solo da los 2/);
+});

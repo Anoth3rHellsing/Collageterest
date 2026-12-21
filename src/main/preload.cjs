@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('api', {
   copyImage: (data) => ipcRenderer.invoke('clipboard:writeImage', data),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   clearCache: () => ipcRenderer.invoke('cache:clear'),
+  setUnsaved: (value) => ipcRenderer.send('app:setUnsaved', value),
+  saveCloseDone: (ok) => ipcRenderer.send('app:saveCloseDone', ok),
   appInfo: () => ipcRenderer.invoke('app:info'),
   pathForFile: (file) => {
     try {

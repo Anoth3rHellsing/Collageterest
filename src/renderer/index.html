@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' blob: data:; font-src 'self' data:"
+      content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' blob: data:; font-src 'self' data:"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Collageterest</title>
@@ -47,11 +47,14 @@
                   <option value="rss">RSS (pines recientes)</option>
                   <option value="api">API oficial (token)</option>
                 </select>
-                <input id="boardLimit" type="number" min="5" max="1000" step="5" value="150" title="Máximo de pines" />
               </div>
+              <label class="field inline">
+                <span>Pines</span>
+                <input id="boardRange" type="text" value="1-150" placeholder="1-150" autocomplete="off" spellcheck="false" title="Tramo a cargar: 50-120, 1-20, 45 u 80- (hasta el final)" />
+              </label>
               <button class="btn primary block" type="submit" id="boardSubmit">Cargar tablero</button>
             </form>
-            <p class="hint">Admite URLs de tablero, de sección (<code>/usuario/tablero/seccion</code>) y enlaces cortos <code>pin.it</code>. Puedes combinar varios tableros.</p>
+            <p class="hint">Admite URLs de tablero, de sección (<code>/usuario/tablero/seccion</code>) y enlaces cortos <code>pin.it</code>. Puedes combinar varios tableros. En <b>Pines</b> eliges el tramo: <code>50-120</code> carga del pin 50 al 120.</p>
           </div>
 
           <div class="card" id="sourcesCard" hidden>
@@ -90,12 +93,24 @@
 
         <section class="tab-panel" data-panel="library">
           <div class="library-tools">
+            <div class="range-bar" id="rangeBar" hidden>
+              <select id="rangeSource" class="small" title="Tablero del tramo"></select>
+              <form id="rangeForm" class="row">
+                <button class="btn small icon" id="rangePrev" type="button" aria-label="Tramo anterior">‹</button>
+                <input id="rangeInput" type="text" placeholder="Pines: 50-120" autocomplete="off" spellcheck="false" aria-label="Tramo de pines" title="50-120, 1-20, 45 u 80- (hasta el final). Intro para aplicar" />
+                <button class="btn small icon" id="rangeNext" type="button" aria-label="Tramo siguiente">›</button>
+                <button class="btn small" type="submit">Usar</button>
+                <button class="link" id="rangeClear" type="button" title="Volver a usar todos los pines cargados">Quitar</button>
+              </form>
+              <p class="hint" id="rangeInfo"></p>
+            </div>
             <div class="row">
               <button class="btn small" data-select="all">Todas</button>
               <button class="btn small" data-select="none">Ninguna</button>
               <button class="btn small" data-select="invert">Invertir</button>
               <select id="libraryFilter" class="small">
                 <option value="all">Ver todas</option>
+                <option value="range" hidden disabled>Tramo</option>
                 <option value="selected">En el collage</option>
                 <option value="excluded">Descartadas</option>
                 <option value="flagged">Con avisos</option>
@@ -123,10 +138,15 @@
         </div>
         <div class="item-tools" id="itemTools" hidden>
             <button class="btn small" data-tool="crop" title="Recortar y encuadrar (doble clic en la imagen)">Recortar</button>
-            <button class="btn small" data-tool="cutout" title="Quita el fondo liso que rodea al objeto">Quitar fondo</button>
-            <label class="tol" id="tolWrap" title="Tolerancia del fondo: más alto quita más" hidden>
-              <span>Tolerancia</span><input type="range" id="cutTol" min="5" max="110" step="1" />
-            </label>
+            <button class="btn small" data-tool="cutout" title="La IA separa el objeto principal y quita el fondo">Quitar fondo</button>
+            <span class="tol" id="tolWrap" hidden>
+              <select id="cutMode" class="small" title="Método para quitar el fondo">
+                <option value="ai">IA</option>
+                <option value="flat">Fondo liso</option>
+              </select>
+              <label for="cutTol" id="cutTolLabel">Conservar</label>
+              <input type="range" id="cutTol" min="5" max="95" step="1" />
+            </span>
             <button class="btn small" data-tool="flip" title="Voltear horizontal">Voltear</button>
             <button class="btn small" data-tool="front" title="Traer al frente ( ] )">Al frente</button>
             <button class="btn small" data-tool="back" title="Enviar atrás ( [ )">Atrás</button>

@@ -148,6 +148,12 @@ details.card[open] summary { margin-bottom: 8px; }
 .thumb:hover .star, .thumb .star.on { opacity: 1; }
 .thumb .star.on { color: #ffd24d; }
 .thumb .flag { position: absolute; left: 3px; bottom: 3px; background: var(--warn); color: #000; font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 4px; }
+.thumb .pos { position: absolute; right: 3px; bottom: 3px; background: rgba(0, 0, 0, 0.6); color: #fff; font: 10px var(--mono); padding: 1px 4px; border-radius: 4px; }
+.range-bar { padding: 0 0 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+.range-bar select { width: 100%; margin-bottom: 6px; }
+.library-tools .range-bar .row { flex-wrap: nowrap; gap: 5px; }
+.range-bar input { flex: 1; padding: 4px 8px; text-align: center; font-family: var(--mono); }
+.range-bar .hint { margin-top: 5px; }
 .thumb .dot { position: absolute; left: 4px; top: 4px; width: 10px; height: 10px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.6); }
 .empty.small { color: var(--muted); text-align: center; padding: 30px 10px; }
 
@@ -201,6 +207,8 @@ details.card[open] summary { margin-bottom: 8px; }
 .btn.icon { font-size: 15px; padding: 2px 8px; }
 .tol { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
 .tol input { width: 90px; }
+.field.inline { flex-direction: row; align-items: center; gap: 10px; }
+.field.inline input { flex: 1; font-family: var(--mono); }
 kbd { font: 11px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .free-help .hint { margin: 0 0 8px; line-height: 1.6; }
 .free-help select { width: auto; flex: 1; }

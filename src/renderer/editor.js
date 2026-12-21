@@ -242,6 +242,7 @@ export function createEditor(host) {
     remove: (id) => {
       const item = itemOf(id);
       item.selected = false;
+      item.out = true;
       if (st.cropping === id) st.cropping = null;
       host.select(null);
       host.commit();
