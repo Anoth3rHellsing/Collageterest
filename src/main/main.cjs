@@ -3,10 +3,14 @@ const { app, BrowserWindow, ipcMain, dialog, net, protocol, shell, clipboard, na
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
+const { autoUpdater } = require('electron-updater');
 const pinterest = require('./pinterest.cjs');
+const { createUpdater } = require('./updater.cjs');
 
 const isDev = process.argv.includes('--dev');
 const isSmoke = process.argv.includes('--smoke-test');
+// prueba de la CI: busca, descarga e instala la actualización sin intervención
+const isUpdateTest = process.argv.includes('--update-test');
 const ROOT_DIR = path.join(__dirname, '..', '..');
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
 // Motor y modelo de IA para quitar fondos: en la app empaquetada van fuera del asar (extraResources).
@@ -34,7 +38,8 @@ let pendingOpenFile = null;
 const feedCache = new Map(); // páginas de tableros ya leídas, para pasar de un tramo de pines al siguiente
 let unsaved = false; // lo informa el renderer
 let quitting = false; // el cierre viene de «Salir», no solo de cerrar la ventana
-let closing = null; // cierre en curso a la espera de respuesta o de guardar: { quit }
+let closing = null; // cierre en curso a la espera de respuesta o de guardar: { proceed }
+let updater = null; // solo en la app instalada (Windows y macOS)
 
 // ---------- utilidades ----------
 const cacheDir = () => path.join(app.getPath('userData'), 'image-cache');
@@ -105,29 +110,39 @@ function closeWindow(win, quit) {
   if (quit) app.quit();
 }
 
-/** Con cambios sin guardar pregunta antes de cerrar; el aviso lo da el proceso principal para que siempre haya salida. */
-async function onWindowClose(e, win) {
-  if (!unsaved || isSmoke) return;
-  e.preventDefault();
-  const quit = quitting;
-  quitting = false;
+/**
+ * Ejecuta `proceed` cuando se puede cerrar la ventana sin perder nada. Con cambios sin guardar pregunta antes;
+ * el aviso lo da el proceso principal para que siempre haya salida.
+ */
+async function whenSafeToClose(win, proceed, moment = 'cerrar') {
+  if (!unsaved || !win) return proceed();
   if (closing?.asking) return;
-  closing = { quit, asking: true };
+  closing = { proceed, asking: true };
   const { response } = await dialog.showMessageBox(win, {
     type: 'warning',
     title: 'Collageterest',
-    message: '¿Guardar los cambios antes de cerrar?',
+    message: `¿Guardar los cambios antes de ${moment}?`,
     detail: 'Si no los guardas, se perderán.',
     buttons: ['Guardar', 'No guardar', 'Cancelar'],
     defaultId: 0,
     cancelId: 2,
     noLink: true,
   });
-  if (response === 1) return closeWindow(win, quit);
   if (response === 0) {
-    closing = { quit, asking: false };
+    closing = { proceed, asking: false };
     sendToRenderer('menu', 'save-close');
-  } else closing = null;
+    return;
+  }
+  closing = null;
+  if (response === 1) proceed();
+}
+
+function onWindowClose(e, win) {
+  if (!unsaved || isSmoke) return;
+  e.preventDefault();
+  const quit = quitting;
+  quitting = false;
+  whenSafeToClose(win, () => closeWindow(win, quit));
 }
 
 async function reloadWindow() {
@@ -223,6 +238,57 @@ function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
 }
 
+// ---------- actualizaciones ----------
+function setupUpdater() {
+  if (isSmoke || !app.isPackaged || !['win32', 'darwin'].includes(process.platform)) return;
+  updater = createUpdater({
+    autoUpdater,
+    platform: process.platform,
+    fetchImpl,
+    dir: path.join(app.getPath('temp'), 'collageterest-update'),
+    notify: isUpdateTest ? runUpdateTest : (state) => sendToRenderer('update', state),
+    beforeInstall: () => new Promise((resolve) => {
+      whenSafeToClose(mainWindow, () => {
+        unsaved = false;
+        resolve(true);
+      }, 'actualizar');
+    }),
+    openFile: async (file, version) => {
+      if (isUpdateTest) return;
+      const error = await shell.openPath(file);
+      if (error) return shell.showItemInFolder(file);
+      const { response } = await dialog.showMessageBox({
+        type: 'info',
+        message: `Collageterest ${version} está lista para instalar`,
+        detail: 'Cierra Collageterest y, en la ventana que se ha abierto, arrástrala a Aplicaciones y elige «Reemplazar».',
+        buttons: ['Cerrar Collageterest', 'Más tarde'],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (response === 0) app.quit();
+    },
+  });
+  if (isUpdateTest) {
+    setTimeout(() => app.exit(1), 180000);
+    updater.check();
+  } else updater.start();
+}
+
+function runUpdateTest(state) {
+  if (state.percent % 25 === 0) console.log(`UPDATE ${JSON.stringify(state)}`);
+  if (state.error || state.status === 'none') app.exit(1);
+  else if (state.status === 'available') setImmediate(() => updater.act());
+  else if (state.status === 'ready') {
+    if (process.platform === 'darwin') app.exit(0);
+    else setImmediate(() => updater.act());
+  }
+}
+
+function checkUpdatesFromMenu() {
+  if (updater) return updater.check({ manual: true });
+  dialog.showMessageBox({ type: 'info', message: 'Las actualizaciones solo funcionan en la app instalada.' });
+}
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
   const template = [
@@ -268,6 +334,16 @@ function buildMenu() {
       ],
     },
     { role: 'windowMenu', label: 'Ventana' },
+    {
+      role: 'help',
+      label: 'Ayuda',
+      submenu: [
+        { label: 'Buscar actualizaciones…', click: checkUpdatesFromMenu },
+        { label: 'Novedades de cada versión', click: () => shell.openExternal('https://github.com/Anoth3rHellsing/Collageterest/releases') },
+        { type: 'separator' },
+        { label: `Versión ${app.getVersion()}`, enabled: false },
+      ],
+    },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -390,8 +466,11 @@ function registerIpc() {
   ipcMain.on('app:saveCloseDone', (_e, ok) => {
     const c = closing;
     closing = null;
-    if (ok && c && mainWindow) closeWindow(mainWindow, c.quit);
+    if (ok && c) c.proceed();
   });
+
+  ipcMain.handle('update:get', () => updater?.state || null);
+  ipcMain.handle('update:act', () => updater?.act());
 
   ipcMain.handle('app:info', () => ({ version: app.getVersion(), platform: process.platform }));
 }
@@ -460,6 +539,7 @@ if (!gotLock) {
     registerIpc();
     buildMenu();
     createWindow();
+    setupUpdater();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });

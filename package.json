@@ -1,7 +1,7 @@
 {
   "name": "collageterest",
   "productName": "Collageterest",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Crea collages a partir de tableros de Pinterest para research de UX/UI, con análisis y recomendaciones automáticas.",
   "author": "Collageterest",
   "license": "MIT",
@@ -112,6 +112,14 @@
       "target": [
         "AppImage"
       ]
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "Anoth3rHellsing",
+      "repo": "Collageterest"
     }
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
   }
 }

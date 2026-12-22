@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('api', {
   clearCache: () => ipcRenderer.invoke('cache:clear'),
   setUnsaved: (value) => ipcRenderer.send('app:setUnsaved', value),
   saveCloseDone: (ok) => ipcRenderer.send('app:saveCloseDone', ok),
+  getUpdate: () => ipcRenderer.invoke('update:get'),
+  runUpdate: () => ipcRenderer.invoke('update:act'),
+  onUpdate: (cb) => ipcRenderer.on('update', (_e, state) => cb(state)),
   appInfo: () => ipcRenderer.invoke('app:info'),
   pathForFile: (file) => {
     try {

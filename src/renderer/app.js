@@ -1843,6 +1843,35 @@ async function confirmDiscard() {
   return window.confirm('Hay cambios sin guardar. ¿Continuar y descartarlos?');
 }
 
+// ---------------------------------------------------------------- actualizaciones
+function setupUpdates(platform) {
+  const btn = $('#updateBtn');
+  let announced = null;
+  const show = (u) => {
+    if (!u) return;
+    const labels = {
+      available: `Actualizar a ${u.version}`,
+      downloading: `Descargando ${u.percent} %`,
+      ready: platform === 'darwin' ? 'Abrir instalador' : 'Reiniciar y actualizar',
+    };
+    btn.hidden = !labels[u.status];
+    btn.disabled = u.status === 'downloading';
+    btn.textContent = labels[u.status] || '';
+    btn.title = u.status === 'ready' && platform !== 'darwin' ? 'Si no reinicias ahora, se instalará al cerrar la app' : u.version ? `Tienes disponible la versión ${u.version}` : '';
+    if (u.status === 'available' && !u.error && announced !== u.version) {
+      announced = u.version;
+      toast(`Hay una versión nueva: ${u.version}. Actualiza con el botón verde de arriba.`, 'info', 7000);
+    }
+    if (!u.manual) return;
+    if (u.status === 'none') toast('Ya tienes la última versión.');
+    else if (u.status === 'checking') toast('Buscando actualizaciones…');
+    else if (u.error) toast(`No se pudo ${u.version ? 'descargar la actualización' : 'comprobar si hay actualizaciones'}: ${u.error}`, 'error', 6000);
+  };
+  btn.onclick = () => api.runUpdate();
+  api.onUpdate(show);
+  api.getUpdate().then(show);
+}
+
 function setupActions(openExport) {
   const actions = {
     new: async () => (await confirmDiscard()) && resetProject(),
@@ -1906,6 +1935,7 @@ async function init() {
   }
   const info = await api.appInfo().catch(() => ({}));
   if (info.platform === 'darwin') document.body.classList.add('mac');
+  setupUpdates(info.platform);
   buildDesignPanel();
   setupLibrary();
   setupPreviewInteractions();

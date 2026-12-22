@@ -36,6 +36,15 @@ Cada push a GitHub lanza el workflow **Build** (`.github/workflows/build.yml`), 
 
 **Releases:** en cada push a la rama principal, si todavía no está publicada la release `v<versión de package.json>`, el workflow sube los dos instaladores a un borrador y lo publica cuando están ambos. Para publicar una versión nueva, sube el número de `version` en `package.json`. También se puede lanzar a mano desde *Actions → Build → Run workflow* o empujando un tag `v*`.
 
+## Actualizaciones
+
+La app busca versiones nuevas al abrirse y cada 4 horas en las [releases](https://github.com/Anoth3rHellsing/Collageterest/releases) de este repositorio. Si hay una, aparece un botón verde arriba: no descarga nada hasta que lo pulsas. También puedes buscarla en *Ayuda → Buscar actualizaciones…*
+
+- **Windows:** descarga, instala y reabre la app sola. Si no reinicias en el momento, se instala al cerrarla.
+- **macOS:** descarga el `.dmg` y lo abre; el último paso (arrastrar la app a Aplicaciones y reemplazarla) es manual, porque la actualización automática de macOS exige una firma de Apple Developer.
+
+En ambos casos se comprueba el SHA-512 de la descarga y se pregunta antes si hay cambios sin guardar. En cada compilación, la CI prueba una actualización real (`scripts/update-test.mjs`).
+
 > **macOS:** la app no está firmada con un certificado de Apple Developer ni notarizada. La primera vez ábrela con clic derecho → *Abrir*. Si macOS dice que está dañada, ejecuta `xattr -cr /Applications/Collageterest.app`.
 >
 > **Windows:** SmartScreen puede avisar porque el ejecutable no está firmado: *Más información → Ejecutar de todas formas*.
@@ -75,6 +84,7 @@ Usa el contenido de Pinterest para research interno y respeta los derechos de au
 ```
 src/main/main.cjs        Proceso principal: ventana, menú, IPC, descargas con caché, protocolo app://
 src/main/preload.cjs     API segura expuesta al renderer (contextIsolation + sandbox)
+src/main/updater.cjs     Actualizaciones desde las releases de GitHub
 src/main/pinterest.cjs   Lectura de tableros (web pública, RSS, API v5)
 src/renderer/app.js      Interfaz, estado e historial
 src/renderer/editor.js   Edición con el ratón sobre el lienzo

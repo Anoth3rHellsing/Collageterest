@@ -70,6 +70,8 @@ body.mac .topbar { padding-left: 84px; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 .btn.primary:hover { background: #ff1a3c; }
+.btn.update { border-color: var(--ok); color: var(--ok); font-weight: 600; margin-right: 6px; font-variant-numeric: tabular-nums; }
+.btn.update:disabled { opacity: 0.85; }
 .btn.ghost { background: transparent; border-color: transparent; }
 .btn.ghost:hover { background: var(--panel-2); }
 .btn.small { padding: 4px 9px; font-size: 12px; }

@@ -67,6 +67,8 @@ jobs:
           | **Windows 10/11** (x64) | `Collageterest-Setup-*.exe` — instalador |
           | **macOS** (Intel y Apple Silicon) | `Collageterest-*-mac.dmg` — arrastra la app a Aplicaciones |
 
+          Desde la 1.3.0 la app avisa sola cuando hay una versión nueva. El resto de archivos los usa ella para actualizarse; no hace falta descargarlos.
+
           ### Primera apertura
           - **macOS:** la app no está notarizada por Apple. Ábrela con clic derecho → *Abrir*. Si dice que está dañada, ejecuta en Terminal: `xattr -cr /Applications/Collageterest.app`
           - **Windows:** si SmartScreen avisa, pulsa *Más información → Ejecutar de todas formas*.
@@ -89,12 +91,12 @@ jobs:
             os: windows-latest
             target: --win nsis
             app: dist/win-unpacked/Collageterest.exe
-            file: dist/Collageterest-Setup-*.exe
+            file: dist/Collageterest-Setup-*.exe dist/Collageterest-Setup-*.exe.blockmap dist/latest.yml
           - name: macOS
             os: macos-15-intel
             target: --mac dmg
             app: dist/mac-universal/Collageterest.app/Contents/MacOS/Collageterest
-            file: dist/Collageterest-*-mac.dmg
+            file: dist/Collageterest-*-mac.dmg dist/latest-mac.yml
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -112,6 +114,12 @@ jobs:
       - name: Smoke test de la app empaquetada
         shell: bash
         run: '"${{ matrix.app }}" --smoke-test'
+      - name: Construir una versión posterior para probar la actualización
+        if: runner.os == 'Windows'
+        run: npx electron-builder --win nsis --x64 --publish never "-c.extraMetadata.version=99.0.0" "-c.directories.output=dist-next"
+      - name: Prueba de actualización real
+        run: node scripts/update-test.mjs
+        timeout-minutes: 8
       - name: Subir el instalador al borrador de la release
         if: needs.draft.outputs.publish == 'true'
         shell: bash
@@ -132,6 +140,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.draft.outputs.tag }}
         run: |
-          N=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith(".exe") or endswith(".dmg"))] | length')
-          [ "$N" = 2 ] || { echo "Faltan instaladores ($N de 2)"; exit 1; }
+          # los .yml son los que lee la app para saber que hay versión nueva
+          N=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith(".exe") or endswith(".dmg") or . == "latest.yml" or . == "latest-mac.yml")] | length')
+          [ "$N" = 4 ] || { echo "Faltan archivos en la release ($N de 4)"; exit 1; }
           gh release edit "$TAG" --draft=false --latest
