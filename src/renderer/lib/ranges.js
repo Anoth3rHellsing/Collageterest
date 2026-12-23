@@ -64,3 +64,25 @@ export function missingIn(ranges, have, end = null) {
   }
   return false;
 }
+
+/**
+ * Trocea los tramos en grupos de `size` pines. getEnd() da el último pin conocido (null si no se sabe) y se consulta
+ * en cada paso, porque el final real puede descubrirse al cargar.
+ */
+export function* chunkRanges(ranges, size, getEnd = () => null) {
+  for (const r of ranges) {
+    for (let from = r.from; from <= Math.min(r.to, getEnd() || Infinity); from += size) {
+      yield { from, to: Math.min(from + size - 1, r.to, getEnd() || Infinity) };
+    }
+  }
+}
+
+/** Número de grupos que saldrán, o null si no se conoce el final del tablero. */
+export function countChunks(ranges, size, end = null) {
+  let n = 0;
+  for (const r of clampRanges(ranges, end)) {
+    if (r.to === Infinity) return null;
+    n += Math.ceil((r.to - r.from + 1) / size);
+  }
+  return n;
+}

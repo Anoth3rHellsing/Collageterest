@@ -7,7 +7,8 @@ import { buildPdf, buildTokens, buildMarkdownReport, buildHtmlReport } from './l
 import { seedFromCells, defaultEntry, entryFromRect, frameRect, cropOf } from './lib/freeform.js';
 import { removeBackground, applyMask } from './lib/cutout.js';
 import { segment } from './lib/segment.js';
-import { parseRanges, formatRanges, inRanges, spanOf, clampRanges, stepRanges, missingIn } from './lib/ranges.js';
+import { parseRanges, formatRanges, inRanges, spanOf, clampRanges, stepRanges, missingIn, chunkRanges, countChunks } from './lib/ranges.js';
+import { NEWS, newsSince } from './lib/news.js';
 import { createEditor } from './editor.js';
 
 const api = window.api;
@@ -29,8 +30,10 @@ const state = {
   order: 0,
   busy: false,
   free: null, // posiciones del modo «A mano»: { [itemId]: entrada libre }
+  composed: new Set(), // tramos que se han visto en «A mano»: su colocación se respeta al exportar series
   cropping: null, // id de la imagen que se está recortando
   range: null, // tramo de pines en uso: { sourceId, ranges, size }
+  job: null, // tarea larga en curso: { cancelled, finished }
 };
 let editor = null;
 
@@ -132,7 +135,10 @@ function renderPreview() {
     return;
   }
   if (items.some((it) => !it.bitmap || (it.edit?.cutout && !it.cutBitmap && !cutting.has(it.id)))) ensureBitmaps();
-  if (state.settings.layout === 'free') ensureFreeEntries(items, size);
+  if (state.settings.layout === 'free') {
+    ensureFreeEntries(items, size);
+    if (state.range && !state.job) state.composed.add(composedKey(state.range.sourceId, state.range.ranges));
+  }
   const plan = planCollage(items, state.settings, size, currentPalette(), state.free);
   state.plan = plan;
   const label = LAYOUTS.find((l) => l.id === plan.layoutId)?.label || plan.layoutId;
@@ -182,11 +188,16 @@ function enterFree(fromLayout) {
   scheduleRender({ analysis: false });
 }
 
-function ensureFreeEntries(items, size) {
-  // primera vez con estas imágenes (p. ej. un tramo nuevo): se parte de una composición automática
-  if (items.length && !items.some((it) => state.free?.[it.id])) {
+const composedKey = (sourceId, ranges) => `${sourceId}:${formatRanges(ranges)}`;
+
+/** reseed: recompone todas en vez de respetar las que ya tenían sitio. */
+function ensureFreeEntries(items, size, { reseed = false } = {}) {
+  const missing = items.filter((it) => !state.free?.[it.id]).length;
+  // casi todas son nuevas (p. ej. otro tramo): se parte de una composición automática, sin mover las ya colocadas
+  if (items.length && (reseed || missing > items.length - missing)) {
     const plan = planCollage(items, { ...state.settings, layout: 'auto' }, size, currentPalette());
-    state.free = { ...state.free, ...seedFromCells(plan.cells, size.width, size.height) };
+    const seeded = seedFromCells(plan.cells, size.width, size.height);
+    state.free = reseed ? { ...state.free, ...seeded } : { ...seeded, ...state.free };
   }
   state.free = state.free || {};
   let maxZ = Object.values(state.free).reduce((m, e) => Math.max(m, e.z || 0), 0);
@@ -285,7 +296,7 @@ function trimToSilhouette(item, bbox) {
 }
 
 /** Recalcula la imagen sin fondo con los ajustes actuales. Devuelve false si no hay nada que quitar o falla. */
-async function applyCutout(item) {
+async function applyCutout(item, report = toast) {
   const e = item.edit;
   const ai = cutMode(item) === 'ai';
   if (ai && !item.aiMask && !item.maskUrl) {
@@ -303,7 +314,7 @@ async function applyCutout(item) {
     }
     if (info.removed < 0.01) {
       status('Listo.');
-      toast(ai ? 'La IA no ha encontrado un fondo que quitar en esta imagen.' : 'No hay un fondo liso alrededor de esta imagen. Prueba con el modo IA.', 'error', 5000);
+      report(ai ? 'La IA no ha encontrado un fondo que quitar en esta imagen.' : 'No hay un fondo liso alrededor de esta imagen. Prueba con el modo IA.', 'error', 5000);
       return false;
     }
     e.cutout = true;
@@ -312,12 +323,54 @@ async function applyCutout(item) {
     return true;
   } catch (err) {
     status('No se pudo quitar el fondo.');
-    toast(errMsg(err), 'error', 6000);
+    report(errMsg(err), 'error', 6000);
     return false;
   } finally {
     cutting.delete(item.id);
     updateItemTools();
   }
+}
+
+function restoreBackground(item) {
+  const e = item.edit;
+  e.cutout = false;
+  if (e.autoCrop && sameCrop(cropOf(item), e.autoCrop)) setCrop(item, e.cropBefore);
+  delete e.autoCrop;
+  delete e.cropBefore;
+}
+
+const allCut = (items) => items.length > 0 && items.every((it) => it.edit?.cutout);
+
+/** Quita el fondo a todas las imágenes del collage, o lo restaura si ya lo tienen todas quitado. Se deshace de una vez. */
+async function cutoutAll() {
+  const items = selectedItems();
+  if (!items.length || cutting.size) return;
+  if (state.cropping) editor?.finishCrop();
+  if (allCut(items)) {
+    items.forEach(restoreBackground);
+    status('Fondos restaurados.');
+    return commitEdit();
+  }
+  const pending = items.filter((it) => !it.edit?.cutout);
+  await runJob('Quitar el fondo a todas', async (job) => {
+    let done = 0;
+    let lastError = '';
+    for (const [i, item] of pending.entries()) {
+      job.update(`Imagen ${i + 1} de ${pending.length}`, i, pending.length);
+      await ensureAllBitmaps();
+      if (job.cancelled) break;
+      if (!item.bitmap) continue;
+      item.edit = item.edit || {};
+      item.edit.cutMode = item.edit.cutMode || 'ai';
+      if (await applyCutout(item, (msg) => (lastError = msg))) done++;
+      scheduleRender({ analysis: false });
+    }
+    if (done) commitEdit();
+    if (!done && !job.cancelled) throw new Error(lastError || 'No se pudo quitar el fondo.');
+    status(`Fondo quitado en ${done} de ${pending.length} imágenes.`);
+    if (job.cancelled) return `Cancelado. Fondo quitado en ${done} de ${pending.length} imágenes.`;
+    return done === pending.length ? null : `Fondo quitado en ${done} de ${pending.length} imágenes. En el resto la IA no distingue un objeto principal.`;
+  });
 }
 
 async function toggleCutout(id) {
@@ -326,10 +379,7 @@ async function toggleCutout(id) {
   item.edit = item.edit || {};
   const e = item.edit;
   if (e.cutout) {
-    e.cutout = false;
-    if (e.autoCrop && sameCrop(cropOf(item), e.autoCrop)) setCrop(item, e.cropBefore);
-    delete e.autoCrop;
-    delete e.cropBefore;
+    restoreBackground(item);
     status('Fondo restaurado.');
     commitEdit();
     return;
@@ -396,6 +446,10 @@ const blobToDataUrl = (blob) =>
 function updateItemTools() {
   const it = state.activeId && state.items.find((x) => x.id === state.activeId && x.selected);
   $('#itemTools').hidden = !it;
+  const inCollage = selectedItems();
+  $('#cutoutAll').hidden = !state.items.length;
+  $('#cutoutAll').disabled = !inCollage.length || cutting.size > 0;
+  $('#cutoutAll').textContent = allCut(inCollage) ? 'Restaurar el fondo a todas' : 'Quitar el fondo a todas';
   $('#undoBtn').disabled = hist.idx <= 0;
   $('#redoBtn').disabled = hist.idx >= hist.stack.length - 1;
   if (!it) return;
@@ -623,6 +677,12 @@ function ensureBitmaps() {
   return restoring;
 }
 
+/** Como ensureBitmaps, pero sin conformarse con una recuperación que empezó con otras imágenes en el collage. */
+async function ensureAllBitmaps() {
+  do await ensureBitmaps();
+  while (selectedItems().some((it) => !it.bitmap));
+}
+
 const sourceKey = (input, boardId) =>
   boardId ? `id:${boardId}` : String(input || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^([a-z]{2,3}\.)?pinterest\.[a-z.]+\//, '').replace(/[?#].*$/, '').replace(/^\/+|\/+$/g, '');
 
@@ -645,6 +705,7 @@ function insertInOrder(source, fresh) {
 /**
  * Carga los pines de `ranges`. fresh: relee el tablero en vez de seguir donde se quedó.
  * replace: el collage pasa a ser ese tramo aunque haya otros tableros cargados.
+ * Devuelve true si ha podido leer el tablero.
  */
 async function loadBoard(input, mode, { boardId, ranges, fresh = false, replace = false, size } = {}) {
   if (state.busy) return toast('Espera a que termine la carga actual.');
@@ -682,7 +743,7 @@ async function loadBoard(input, mode, { boardId, ranges, fresh = false, replace 
     renderLibrary();
     if (res.warning) toast(res.warning, 'info', 7000);
     status(`«${res.title}»: ${wanted.length} pines (${added.length} nuevos). Descargando…`);
-    if (!state.settings.title && state.sources.length === 1) {
+    if (!state.job && !state.settings.title && state.sources.length === 1) {
       state.settings.title = res.title;
       $('#title').value = res.title;
     }
@@ -695,6 +756,7 @@ async function loadBoard(input, mode, { boardId, ranges, fresh = false, replace 
     const spanText = wanted.length ? ` (${wanted[0].pos}–${wanted[wanted.length - 1].pos}${res.pinCount ? ` de ${res.pinCount}` : ''})` : '';
     status(`«${res.title}» listo: ${wanted.length - failed} pines${spanText}${failed ? `; ${failed} no se pudieron descargar` : ''}.`);
     if (to - from + 1 > MAX_LOAD && res.pins.length >= MAX_LOAD) toast(`Se cargan como mucho ${MAX_LOAD} pines de una vez. Pasa al tramo siguiente para continuar.`, 'info', 6000);
+    return true;
   } catch (err) {
     status('Error al cargar el tablero.');
     toast(errMsg(err), 'error', 7000);
@@ -851,7 +913,7 @@ async function importFiles(files) {
   renderSources();
   renderLibrary();
   scheduleRender();
-  status(`${items.length} imágenes importadas.`);
+  status(items.length === 1 ? '1 imagen importada.' : `${items.length} imágenes importadas.`);
 }
 
 async function importPaths(paths) {
@@ -873,7 +935,7 @@ async function importPaths(paths) {
   renderSources();
   renderLibrary();
   scheduleRender();
-  status(`${items.length} imágenes importadas.`);
+  status(items.length === 1 ? '1 imagen importada.' : `${items.length} imágenes importadas.`);
 }
 
 function ensureLocalSource() {
@@ -1447,7 +1509,7 @@ function applyAction(a) {
 
 // ---------------------------------------------------------------- exportación
 async function renderFull(scale = 1) {
-  await ensureBitmaps();
+  await ensureAllBitmaps();
   const size = currentSize();
   const s = Math.min(scale, Math.sqrt((16384 * 16384 * 0.5) / (size.width * size.height)), 16384 / Math.max(size.width, size.height));
   const W = Math.round(size.width * s);
@@ -1462,36 +1524,114 @@ async function renderFull(scale = 1) {
 }
 
 const rangeSuffix = () => (state.range ? ` ${formatRanges(state.range.ranges)}` : '');
-const baseName = () => `${state.settings.title || 'collage'}${rangeSuffix()}`.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 80) || 'collage';
+const safeName = (text) => text.replace(/[\\/:*?"<>|]+/g, '').trim();
+const baseName = () => safeName(`${state.settings.title || 'collage'}${rangeSuffix()}`).slice(0, 80) || 'collage';
+
+async function encodeCollage(fmt, quality, scale) {
+  const { canvas, size, W, H } = await renderFull(scale);
+  if (fmt === 'pdf') {
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: quality / 100 });
+    const page = pdfPageSize(size);
+    return { W, H, data: buildPdf(new Uint8Array(await blob.arrayBuffer()), page.w, page.h, { title: state.settings.title || 'Collage' }) };
+  }
+  const type = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }[fmt];
+  const blob = await canvas.convertToBlob({ type, quality: quality / 100 });
+  return { W, H, data: new Uint8Array(await blob.arrayBuffer()) };
+}
 
 async function exportImage(fmt, quality, scale) {
   if (!selectedItems().length) return toast('No hay imágenes en el collage.');
   status('Generando imagen a tamaño completo…');
   await nextFrame();
   try {
-    const { canvas, size, W, H } = await renderFull(scale);
-    let data;
-    let filters;
-    let ext = fmt;
-    if (fmt === 'pdf') {
-      const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: quality / 100 });
-      const page = pdfPageSize(size);
-      data = buildPdf(new Uint8Array(await blob.arrayBuffer()), page.w, page.h, { title: state.settings.title || 'Collage' });
-      filters = [{ name: 'PDF', extensions: ['pdf'] }];
-    } else {
-      const type = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }[fmt];
-      const blob = await canvas.convertToBlob({ type, quality: quality / 100 });
-      data = new Uint8Array(await blob.arrayBuffer());
-      filters = [{ name: fmt.toUpperCase(), extensions: [fmt === 'jpg' ? 'jpg' : fmt] }];
-      ext = fmt;
-    }
-    const saved = await api.saveFile({ defaultName: `${baseName()}.${ext}`, filters, data });
+    const { data, W, H } = await encodeCollage(fmt, quality, scale);
+    const filters = [{ name: fmt.toUpperCase(), extensions: [fmt] }];
+    const saved = await api.saveFile({ defaultName: `${baseName()}.${fmt}`, filters, data });
     status(saved ? `Exportado: ${saved} (${W}×${H})` : 'Exportación cancelada.');
     if (saved) toast('Collage exportado.');
   } catch (err) {
     status('Error al exportar.');
     toast(errMsg(err), 'error', 6000);
   }
+}
+
+/**
+ * Un collage por cada `size` pines del tablero, guardados en una carpeta. Va cargando los pines que falten.
+ * Al terminar, el collage que había en pantalla queda como estaba.
+ */
+async function exportSeries(source, ranges, size, fmt, quality, scale) {
+  if (state.busy) return toast('Espera a que termine la carga actual.');
+  const dir = await api.pickFolder();
+  if (!dir) return;
+  if (state.cropping) editor?.finishCrop();
+  await runJob('Exportar el tablero por tramos', async (job) => {
+    const before = { snap: snapshot(), stack: hist.stack, idx: hist.idx, dirty: state.dirty, activeId: state.activeId, filter: $('#libraryFilter').value };
+    const known = new Set(state.items.map((it) => it.id));
+    const onScreen = new Set(selectedItems().map((it) => it.id));
+    const getEnd = () => sourceEnd(source);
+    const digits = Math.max(3, String(getEnd() || '').length);
+    const pad = (n) => String(n).padStart(digits, '0');
+    const title = safeName(state.settings.title || source.title || 'collage').slice(0, 80) || 'collage';
+    const collages = (n) => `${n} ${n === 1 ? 'collage guardado' : 'collages guardados'}`;
+    let saved = 0;
+    let failedPins = 0;
+    let error = null;
+    try {
+      let i = 0;
+      for (const chunk of chunkRanges(ranges, size, getEnd)) {
+        if (job.cancelled) break;
+        const total = countChunks(ranges, size, getEnd());
+        job.update(`Collage ${i + 1}${total ? ` de ${total}` : ''}: pines ${formatRanges([chunk], '–')}`, i, total);
+        i++;
+        const have = new Set(itemsOf(source).map((it) => it.pos));
+        if (source.mode !== 'local' && missingIn([chunk], have, source.end)) {
+          const ok = await loadBoard(source.input, source.requestedMode || source.mode, { boardId: source.boardId, ranges: [chunk], replace: true, size });
+          if (!ok) throw new Error('No se pudieron leer más pines de Pinterest.');
+          if (job.cancelled) break;
+        }
+        const reachable = clampRanges([chunk], source.mode === 'local' ? getEnd() : source.end);
+        if (!reachable.length) break; // el tablero era más corto de lo que decía
+        selectRange(source, reachable, size);
+        failedPins += itemsOf(source).filter((it) => it.status === 'error' && inRanges(reachable, it.pos)).length;
+        const items = selectedItems();
+        if (!items.length) {
+          if (!source.end && !itemsOf(source).some((it) => inRanges(reachable, it.pos))) break;
+          continue; // tramo descartado entero
+        }
+        if (state.settings.layout === 'free') {
+          // un tramo que nunca se ha visto así mezclaría trozos de otras composiciones
+          const asSeen = state.composed.has(composedKey(source.id, reachable)) || (items.length === onScreen.size && items.every((it) => onScreen.has(it.id)));
+          ensureFreeEntries(items, currentSize(), { reseed: !asSeen });
+        }
+        runAnalysis(); // la paleta y los créditos son los de este tramo
+        const { data } = await encodeCollage(fmt, quality, scale);
+        await api.saveInFolder({ name: `${title} ${pad(reachable[0].from)}-${pad(reachable[0].to)}.${fmt}`, data });
+        saved++;
+      }
+    } catch (err) {
+      error = err;
+    } finally {
+      const added = state.items.filter((it) => !known.has(it.id));
+      for (const it of added) it.selected = false;
+      applySnapshot(before.snap);
+      hist.stack = before.stack;
+      hist.idx = before.idx;
+      state.dirty = before.dirty || added.length > 0;
+      state.activeId = before.activeId;
+      if (before.filter !== 'range' || state.range) $('#libraryFilter').value = before.filter;
+      releaseBitmaps();
+      renderSources();
+      renderLibrary();
+      updateProjectName();
+      updateItemTools();
+    }
+    status(`Serie: ${collages(saved)} en ${dir}`);
+    if (saved) job.folder = true;
+    if (error) throw saved ? new Error(`${collages(saved)} antes del error: ${errMsg(error)}`) : error;
+    const notes = failedPins ? ` ${failedPins} ${failedPins === 1 ? 'pin no se pudo descargar' : 'pines no se pudieron descargar'}.` : '';
+    if (job.cancelled) return `Cancelado: ${collages(saved)}.${notes}`;
+    return saved ? `Listo: ${collages(saved)}.${notes}` : 'No hay imágenes en esos pines.';
+  });
 }
 
 async function copyCollage() {
@@ -1555,6 +1695,41 @@ function setupExportDialog() {
     const fmt = $('input[name="fmt"]:checked', dlg).value;
     exportImage(fmt, Number($('#quality').value), Number($('#exportScale').value));
   });
+  const seriesPlan = () => {
+    const text = $('#seriesRange').value.trim();
+    const size = Math.round(Number($('#seriesSize').value));
+    if (!(size >= 1 && size <= 500)) throw new Error('Elige entre 1 y 500 pines por collage.');
+    return { ranges: text ? parseRanges(text) : [{ from: 1, to: Infinity }], size };
+  };
+  const updateSeries = () => {
+    const source = rangeSource();
+    $('#seriesBox').hidden = !source;
+    if (!source) return;
+    try {
+      const { ranges, size } = seriesPlan();
+      const n = countChunks(ranges, size, sourceEnd(source));
+      $('#seriesInfo').textContent = `«${source.title}»: ${n == null ? 'tantos collages como hagan falta' : n === 0 ? `solo tiene ${sourceEnd(source)} pines` : `${n} ${n === 1 ? 'collage' : 'collages'}`}.`;
+      $('#doSeries').disabled = n === 0;
+    } catch (err) {
+      $('#seriesInfo').textContent = errMsg(err);
+      $('#doSeries').disabled = true;
+    }
+  };
+  $('#seriesRange').addEventListener('input', updateSeries);
+  $('#seriesSize').addEventListener('input', updateSeries);
+  // Intro en estos campos lanza la serie, no la exportación normal
+  $$('#seriesRange, #seriesSize').forEach((input) =>
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      $('#doSeries').click();
+    })
+  );
+  $('#doSeries').addEventListener('click', () => {
+    const { ranges, size } = seriesPlan();
+    dlg.close('cancel');
+    exportSeries(rangeSource(), ranges, size, $('input[name="fmt"]:checked', dlg).value, Number($('#quality').value), Number($('#exportScale').value));
+  });
   $$('[data-export]', dlg).forEach((b) =>
     b.addEventListener('click', () => {
       dlg.close('cancel');
@@ -1562,10 +1737,69 @@ function setupExportDialog() {
     })
   );
   return () => {
+    if (dlg.open) return;
+    if (!$('#seriesSize').value || state.range?.size) $('#seriesSize').value = Math.min(500, state.range?.size || 40);
     update();
+    updateSeries();
     dlg.returnValue = '';
     dlg.showModal();
   };
+}
+
+// ---------------------------------------------------------------- tareas largas
+/**
+ * Ejecuta una tarea con una ventana de progreso que bloquea el resto de la interfaz y permite cancelar.
+ * task(job) consulta job.cancelled, avisa con job.update(texto, hechos, total) y devuelve el mensaje final (null: cerrar sin más).
+ */
+async function runJob(title, task) {
+  if (state.job) return;
+  const dlg = $('#jobDialog');
+  const close = $('#jobClose');
+  const started = Date.now();
+  let finish;
+  const job = { cancelled: false, folder: false, finished: new Promise((r) => (finish = r)) };
+  job.update = (text, done, total) => {
+    $('#jobText').textContent = job.cancelled ? 'Cancelando…' : text;
+    $('#jobBar').style.width = `${total ? Math.round((done / total) * 100) : 0}%`;
+    const left = done && total ? ((Date.now() - started) / done) * (total - done) : 0;
+    $('#jobEta').textContent = left > 90000 ? `Quedan unos ${Math.round(left / 60000)} minutos` : left ? `Quedan unos ${Math.max(5, Math.round(left / 5000) * 5)} segundos` : '';
+  };
+  job.cancel = () => {
+    job.cancelled = true;
+    close.disabled = true;
+    $('#jobText').textContent = 'Cancelando…';
+    $('#jobEta').textContent = '';
+  };
+  state.job = job;
+  $('#jobTitle').textContent = title;
+  $('#jobFolder').hidden = true;
+  close.textContent = 'Cancelar';
+  close.disabled = false;
+  close.onclick = job.cancel;
+  dlg.oncancel = (e) => {
+    e.preventDefault(); // Esc cancela la tarea; la ventana se cierra cuando para de verdad
+    if (!job.cancelled) job.cancel();
+  };
+  job.update('Preparando…', 0, 0);
+  dlg.showModal();
+  let message = null;
+  try {
+    message = await task(job);
+  } catch (err) {
+    message = errMsg(err);
+  }
+  state.job = null;
+  finish();
+  if (!message) return dlg.close();
+  if (!job.cancelled) $('#jobBar').style.width = '100%';
+  $('#jobText').textContent = message;
+  $('#jobEta').textContent = '';
+  $('#jobFolder').hidden = !job.folder;
+  $('#jobFolder').onclick = () => api.openFolder();
+  close.textContent = 'Cerrar';
+  close.disabled = false;
+  close.onclick = () => dlg.close();
+  dlg.oncancel = null;
 }
 
 // ---------------------------------------------------------------- proyectos
@@ -1588,6 +1822,7 @@ async function serializeProject() {
           mask: (edit?.cutout && edit.cutMode === 'ai' && maskUrl) || undefined,
         })),
       free: state.free,
+      composed: [...state.composed],
       // texto en vez de números: un tramo abierto («80-») no cabe en JSON
       range: state.range && { sourceId: state.range.sourceId, text: formatRanges(state.range.ranges), size: state.range.size },
     },
@@ -1627,6 +1862,7 @@ function resetProject() {
   state.projectPath = null;
   state.activeId = null;
   state.free = null;
+  state.composed = new Set();
   state.cropping = null;
   setRange(null);
   state.order = 0;
@@ -1658,6 +1894,7 @@ async function openProject(file) {
   state.projectPath = f.path;
   const items = (data.items || []).map((d) => Object.assign(makeItem(d), { edit: d.edit || undefined, maskUrl: d.mask || null }));
   state.free = data.free || null;
+  state.composed = new Set(data.composed || []);
   state.order = items.reduce((m, it) => Math.max(m, it.order + 1), 0);
   state.items = items;
   ensurePositions();
@@ -1778,6 +2015,7 @@ function setupDragDrop() {
     e.preventDefault();
     depth = 0;
     overlay.hidden = true;
+    if (state.job) return;
     const files = [...e.dataTransfer.files];
     const collage = files.find((f) => /\.collage$/i.test(f.name));
     if (collage) {
@@ -1788,7 +2026,7 @@ function setupDragDrop() {
   });
   // pegar URL de tablero o imágenes desde el portapapeles
   window.addEventListener('paste', (e) => {
-    if (e.target.closest('input, textarea')) return;
+    if (state.job || e.target.closest('input, textarea')) return;
     const files = [...(e.clipboardData?.files || [])];
     if (files.length) return importFiles(files);
     const text = e.clipboardData?.getData('text') || '';
@@ -1872,6 +2110,39 @@ function setupUpdates(platform) {
   api.getUpdate().then(show);
 }
 
+// ---------------------------------------------------------------- novedades
+function showNews(entries) {
+  const dlg = $('#newsDialog');
+  if (!entries.length || dlg.open) return;
+  $('#newsTitle').textContent = `Novedades de Collageterest ${entries[0].version}`;
+  $('#newsBody').replaceChildren(
+    ...entries.flatMap((n, i) => {
+      const ul = el('ul');
+      for (const [title, text] of n.items) {
+        const li = el('li');
+        li.append(el('b', '', title), el('span', '', text));
+        ul.append(li);
+      }
+      return i ? [el('h4', '', `Versión ${n.version}`), ul] : [ul];
+    })
+  );
+  dlg.showModal();
+}
+
+/** Tras una actualización enseña lo que ha cambiado, una sola vez. */
+function announceVersion({ version, returning, test }) {
+  if (!version || test) return;
+  const KEY = 'collageterest.version';
+  try {
+    const used = returning || localStorage.getItem('collageterest.settings') != null;
+    const entries = newsSince(version, localStorage.getItem(KEY), used);
+    localStorage.setItem(KEY, version);
+    showNews(entries);
+  } catch {
+    /* almacenamiento no disponible */
+  }
+}
+
 function setupActions(openExport) {
   const actions = {
     new: async () => (await confirmDiscard()) && resetProject(),
@@ -1886,11 +2157,20 @@ function setupActions(openExport) {
     export: openExport,
     import: async () => importPaths(await api.pickImages()),
     // Deshacer/rehacer del menú: en campos de texto actúan sobre el texto; si no, sobre el collage.
+    news: () => showNews(NEWS.slice(0, 1)),
     undo: () => (document.activeElement?.matches('input, textarea') ? document.execCommand('undo') : undo()),
     redo: () => (document.activeElement?.matches('input, textarea') ? document.execCommand('redo') : redo()),
   };
   $$('[data-action]').forEach((b) => b.addEventListener('click', () => actions[b.dataset.action]?.()));
-  api.onMenu((a) => actions[a]?.());
+  api.onMenu(async (a) => {
+    // con una tarea en marcha el proyecto está a medias: solo se atiende al cierre (cancelándola antes) y a abrir un archivo (después)
+    if (state.job) {
+      if (a === 'save-close') state.job.cancel();
+      else if (a !== 'open-pending') return;
+      await state.job.finished;
+    }
+    actions[a]?.();
+  });
   $$('[data-external]').forEach((a) =>
     a.addEventListener('click', (e) => {
       e.preventDefault();
@@ -1913,7 +2193,7 @@ function setupActions(openExport) {
     if (p.stage === 'pins') status(`Leyendo pines… ${p.loaded}${p.total ? `/${p.total}` : ''}`);
   });
   window.addEventListener('keydown', (e) => {
-    if (e.target.closest('input, textarea, select')) return;
+    if (state.job || e.target.closest('input, textarea, select')) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -1953,6 +2233,7 @@ async function init() {
     status,
   });
   setupItemTools();
+  $('#cutoutAll').onclick = cutoutAll;
   setupRangeBar();
   resetHistory();
   setupDragDrop();
@@ -1966,6 +2247,7 @@ async function init() {
   scheduleRender();
   const pending = await api.consumePendingOpen();
   if (pending) openProject(pending);
+  announceVersion(info);
   window.__collageReady = true;
 }
 

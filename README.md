@@ -6,6 +6,7 @@ App de escritorio (Windows y macOS) para convertir tableros de Pinterest en coll
 
 - **Carga tableros de Pinterest** pegando la URL (también secciones y enlaces `pin.it`). Puedes combinar varios tableros e importar tus propias capturas arrastrándolas a la ventana.
 - **Trabaja por tramos de pines**: escribe `50-120` y se carga solo del pin 50 al 120, en el orden del tablero. Con ‹ › pasas al tramo anterior o siguiente del mismo tamaño, y los pines que falten se cargan solos. Cada tramo recuerda sus descartes y su colocación a mano, y el nombre del archivo exportado incluye el tramo. También valen `1-20, 45` y `80-` (hasta el final).
+- **Exporta el tablero entero por tramos**: en *Exportar → Tablero por tramos* eliges cuántos pines van en cada collage y se guardan todos en una carpeta (`Mi tablero 001-040.png`, `041-080`…), cargando los pines que falten. En «A mano» se respeta la colocación de los tramos que ya hayas visto así; los demás se componen solos. Nunca sobrescribe archivos y al terminar tu collage queda como estaba.
 - **Formatos de salida**: A5–A1, Carta y Tabloide (a 72/150/300 ppp), slides 16:9 y 4:3, QHD, 4K, frames de Figma (desktop, laptop, tablet, mobile), tablero FigJam/Miro, Dribbble, Behance, Instagram, Story, Pin, LinkedIn y X. También tamaño personalizado en px, mm, cm o pulgadas.
 - **8 maquetas**: Auto, Cuadrícula, Masonry, Filas justificadas, Mosaico con destacado, Bento, Moodboard y **A mano**.
 - **Edición a mano con el ratón** (modo «A mano»; se activa al arrastrar cualquier imagen o al elegir esa maqueta):
@@ -13,6 +14,7 @@ App de escritorio (Windows y macOS) para convertir tableros de Pinterest en coll
   - esquinas para escalar y círculo superior para girar (<kbd>Mayús</kbd>: pasos de 15°);
   - **recortar** con doble clic: arrastras la imagen dentro del marco, la rueda acerca o aleja y los tiradores recortan cada lado;
   - **quitar fondo con IA** en cualquier foto (personas, muebles, vehículos, productos…). Se ejecuta en tu equipo, sin conexión y sin enviar imágenes a ningún sitio. Con «Conservar» ajustas lo ceñido que queda el recorte. Para gráficos sobre fondo uniforme también está el método «Fondo liso», con tolerancia. El marco se ajusta a la silueta y la sombra sigue la forma;
+  - **quitar el fondo a todas** las imágenes del collage de una vez, desde la Biblioteca, con progreso y cancelación;
   - voltear, traer al frente (<kbd>]</kbd>), enviar atrás (<kbd>[</kbd>), restablecer y quitar (<kbd>Supr</kbd>), también desde el clic derecho;
   - mover con las flechas (<kbd>Mayús</kbd>: 10 px), arrastrar miniaturas de la Biblioteca al lienzo y «Recolocar todo» partiendo de cualquier maqueta;
   - deshacer y rehacer (<kbd>Ctrl/Cmd+Z</kbd>, <kbd>Ctrl/Cmd+Mayús+Z</kbd>). La composición se guarda en el proyecto `.collage`. Puedes ajustar columnas, separación, márgenes, esquinas, marco polaroid, sombra, recorte o encaje, fondo, título, pies de foto, numeración, créditos y la tira de paleta.
@@ -95,6 +97,7 @@ src/renderer/lib/        Lógica pura y testeable:
   cutout.js              quitar fondo: aplicar la máscara de la IA y método de fondo liso
   segment.js             IA para separar objeto y fondo (segment-worker.js la ejecuta aparte)
   ranges.js              tramos de pines («50-120»)
+  news.js                novedades de cada versión (se enseñan al actualizar)
   color.js               color (Lab, WCAG, k-means, dHash, armonías)
   keywords.js            palabras clave y taxonomía de patrones UX/UI
   recommend.js           motor de recomendaciones

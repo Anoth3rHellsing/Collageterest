@@ -73,6 +73,10 @@ jobs:
           - **macOS:** la app no está notarizada por Apple. Ábrela con clic derecho → *Abrir*. Si dice que está dañada, ejecuta en Terminal: `xattr -cr /Applications/Collageterest.app`
           - **Windows:** si SmartScreen avisa, pulsa *Más información → Ejecutar de todas formas*.
           NOTES
+          node --input-type=module -e "
+            import { NEWS } from './src/renderer/lib/news.js';
+            console.log('## Novedades\n\n' + NEWS[0].items.map(([t, d]) => '- **' + t + ':** ' + d).join('\n') + '\n');
+          " | cat - notes.md > full.md && mv full.md notes.md
           if [ "$DRAFT" = none ]; then
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Collageterest $TAG" --notes-file notes.md
           else

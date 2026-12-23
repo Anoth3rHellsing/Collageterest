@@ -117,6 +117,7 @@
                 <option value="flagged">Con avisos</option>
               </select>
             </div>
+            <button class="btn small wide" id="cutoutAll" title="La IA quita el fondo a todas las imágenes que están en el collage"></button>
             <p class="hint">Clic: incluir/descartar · ★: destacada · Arrastra para reordenar o suéltala en el lienzo · Doble clic: abrir pin</p>
           </div>
           <div class="library-grid" id="libraryGrid"></div>
@@ -324,6 +325,17 @@
           <button class="btn" value="cancel">Cancelar</button>
           <button class="btn primary" id="doExport" value="default">Exportar imagen</button>
         </div>
+        <div class="stack" id="seriesBox">
+          <hr />
+          <h4>Tablero por tramos</h4>
+          <p class="hint">Un collage por cada grupo de pines, con el formato y el diseño actuales. Los pines que falten se cargan solos.</p>
+          <div class="row series-row">
+            <label class="field"><span>Pines</span><input id="seriesRange" type="text" placeholder="todos" autocomplete="off" spellcheck="false" title="Vacío para todo el tablero, o un tramo como 50-300" /></label>
+            <label class="field"><span>Por collage</span><input id="seriesSize" type="number" min="1" max="500" step="1" /></label>
+            <button class="btn" type="button" id="doSeries">Exportar serie…</button>
+          </div>
+          <p class="hint" id="seriesInfo"></p>
+        </div>
         <hr />
         <h4>Research</h4>
         <div class="row wrap">
@@ -332,6 +344,27 @@
           <button class="btn small" type="button" data-export="tokens-json">Tokens JSON</button>
           <button class="btn small" type="button" data-export="tokens-css">Variables CSS</button>
         </div>
+      </form>
+    </dialog>
+
+    <dialog id="jobDialog" class="dialog">
+      <div class="stack">
+        <h3 id="jobTitle"></h3>
+        <p id="jobText" role="status"></p>
+        <div class="progress job" role="progressbar" aria-labelledby="jobTitle"><div class="progress-bar" id="jobBar"></div></div>
+        <p class="hint" id="jobEta"></p>
+        <div class="row end">
+          <button class="btn" type="button" id="jobFolder" hidden>Abrir carpeta</button>
+          <button class="btn" type="button" id="jobClose">Cancelar</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="newsDialog" class="dialog">
+      <form method="dialog" class="stack">
+        <h3 id="newsTitle"></h3>
+        <div id="newsBody"></div>
+        <div class="row end"><button class="btn primary" value="ok">Entendido</button></div>
       </form>
     </dialog>
 

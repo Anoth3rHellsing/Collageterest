@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, dialog, net, protocol, shell, clipboard, nativeImage, safeStorage, Menu } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const { existsSync } = require('node:fs');
 const crypto = require('node:crypto');
 const { autoUpdater } = require('electron-updater');
 const pinterest = require('./pinterest.cjs');
@@ -39,6 +40,7 @@ const feedCache = new Map(); // páginas de tableros ya leídas, para pasar de u
 let unsaved = false; // lo informa el renderer
 let quitting = false; // el cierre viene de «Salir», no solo de cerrar la ventana
 let closing = null; // cierre en curso a la espera de respuesta o de guardar: { proceed }
+let exportDir = null; // carpeta elegida para exportar una serie de collages
 let updater = null; // solo en la app instalada (Windows y macOS)
 
 // ---------- utilidades ----------
@@ -175,6 +177,7 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
+      backgroundThrottling: false, // las tareas largas (IA, series) siguen a su ritmo con la ventana minimizada
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
@@ -339,7 +342,8 @@ function buildMenu() {
       label: 'Ayuda',
       submenu: [
         { label: 'Buscar actualizaciones…', click: checkUpdatesFromMenu },
-        { label: 'Novedades de cada versión', click: () => shell.openExternal('https://github.com/Anoth3rHellsing/Collageterest/releases') },
+        { label: 'Novedades de esta versión', click: () => sendToRenderer('menu', 'news') },
+        { label: 'Todas las versiones en GitHub', click: () => shell.openExternal('https://github.com/Anoth3rHellsing/Collageterest/releases') },
         { type: 'separator' },
         { label: `Versión ${app.getVersion()}`, enabled: false },
       ],
@@ -417,6 +421,29 @@ function registerIpc() {
     return r.canceled ? [] : r.filePaths;
   });
 
+  ipcMain.handle('files:pickFolder', async () => {
+    const r = await dialog.showOpenDialog(mainWindow, { title: 'Carpeta para los collages', properties: ['openDirectory', 'createDirectory'] });
+    exportDir = r.canceled ? null : r.filePaths[0];
+    return exportDir;
+  });
+
+  // Solo escribe en la carpeta que ha elegido el usuario y nunca sobrescribe: añade « (2)», « (3)»…
+  ipcMain.handle('files:saveInFolder', async (_e, { name, data }) => {
+    if (!exportDir) throw new Error('No hay carpeta elegida.');
+    const { name: stem, ext } = path.parse(path.basename(name));
+    for (let i = 1; ; i++) {
+      const file = path.join(exportDir, `${stem}${i > 1 ? ` (${i})` : ''}${ext}`);
+      try {
+        await fs.writeFile(file, Buffer.from(data), { flag: 'wx' });
+        return file;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+    }
+  });
+
+  ipcMain.handle('files:openFolder', () => exportDir && shell.openPath(exportDir));
+
   ipcMain.handle('files:save', async (_e, { defaultName, filters, data, text }) => {
     const r = await dialog.showSaveDialog(mainWindow, { defaultPath: defaultName, filters });
     if (r.canceled || !r.filePath) return null;
@@ -472,7 +499,12 @@ function registerIpc() {
   ipcMain.handle('update:get', () => updater?.state || null);
   ipcMain.handle('update:act', () => updater?.act());
 
-  ipcMain.handle('app:info', () => ({ version: app.getVersion(), platform: process.platform }));
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    test: isSmoke || isUpdateTest,
+    returning: existsSync(cacheDir()), // ya se había usado: hay imágenes de tableros en caché
+  }));
 }
 
 /** Traduce una ruta app:// a un archivo, sin salir de las carpetas permitidas. */
